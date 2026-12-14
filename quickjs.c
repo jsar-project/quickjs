@@ -54688,8 +54688,14 @@ static double set_date_fields(double fields[minimum_length(7)], int is_local) {
 
     /* adjust for local time and clip */
     if (is_local) {
+#ifdef RQUICKJS_WASM_FREESTANDING
+        /* Looking up the offset as if tv were UTC can select the wrong side
+           of a DST transition. Let the host resolve gaps and overlaps. */
+        tv = rquickjs_browser_local_to_utc(tv);
+#else
         int64_t ti = tv < INT64_MIN ? INT64_MIN : tv >= 0x1p63 ? INT64_MAX : (int64_t)tv;
         tv += getTimezoneOffset(ti) * 60000;
+#endif
     }
     d = time_clip(tv);
 out:
