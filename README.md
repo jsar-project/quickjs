@@ -12,25 +12,25 @@ This project is a _fork_ of the [original QuickJS project] by Fabrice Bellard an
 Head over to the [project website] for instructions on how to get started and more
 documentation.
 
-## Freestanding WebAssembly
+## Runtime host hooks
 
-When building with `RQUICKJS_WASM_FREESTANDING`, provide the following
-`env` imports in the host. Existing hosts need to add `rquickjs_browser_local_to_utc`
-alongside the two clock imports when upgrading.
+An embedder can override the wall clock for `Date`, the monotonic clock for
+`performance`, or the local time zone independently on each runtime. Install
+the hooks before creating contexts so the performance clock keeps the same origin.
 
-```js
-const env = {
-    rquickjs_browser_date_now_us: () => BigInt(Date.now()) * 1000n,
-    rquickjs_browser_hrtime_ns: () => BigInt(Math.floor(performance.now() * 1e6)),
-    rquickjs_browser_local_to_utc: ms => new Date(1970, 0, 1, 0, 0, 0, ms).getTime(),
-};
+```c
+JSHostHooks hooks = { 0 };
+hooks.timezone_offset_seconds = my_offset_at;
+JS_SetHostHooks(rt, &hooks, opaque);
 ```
 
-The conversion takes the number of milliseconds from local midnight on
-January 1, 1970 computed by ECMAScript `MakeDate` and returns UTC milliseconds.
-Both values use `f64`. Passing the count as a calendar field lets the host
-resolve skipped and repeated local times. For the reverse conversion,
-`localtime_r` supplies the offset at a known instant in `tm_gmtoff`.
+The runtime copies the table and borrows `opaque`. Omitted hooks use platform
+defaults. Pass `NULL` for the table to restore all defaults.
+
+`my_offset_at(opaque, unix_seconds)` returns seconds east of UTC at that instant.
+QuickJS chooses the earlier instant for a repeated time and advances skipped
+times by the size of the gap. See the [Wasm embedder](tests/wasm-date.c) and
+[JavaScript host](tests/wasm-date.mjs) for an example using the host's `Date`.
 
 ## Zephyr
 

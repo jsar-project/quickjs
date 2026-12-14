@@ -476,10 +476,10 @@ jobs:
           ls -lh build/qjs.wasm
       - name: test freestanding browser date conversion
         run: |
-          cmake -B build/freestanding -DCMAKE_TOOLCHAIN_FILE=/opt/wasi-sdk/share/cmake/wasi-sdk.cmake \
-            -DCMAKE_C_FLAGS=-DRQUICKJS_WASM_FREESTANDING -DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-undefined
-          cmake --build build/freestanding --target qjs_exe
-          node tests/wasm-date.mjs build/freestanding/qjs
+          /opt/wasi-sdk/bin/clang -I. -D_GNU_SOURCE -DRQUICKJS_WASM_FREESTANDING \
+            tests/wasm-date.c quickjs.c libregexp.c libunicode.c dtoa.c \
+            -Wl,--allow-undefined -o build/wasm-date.wasm
+          node tests/wasm-date.mjs build/wasm-date.wasm
 
   cygwin:
     runs-on: windows-latest

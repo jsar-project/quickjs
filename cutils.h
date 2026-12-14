@@ -49,8 +49,6 @@ extern "C" {
 
 #ifdef RQUICKJS_WASM_FREESTANDING
 int64_t rquickjs_browser_date_now_us(void);
-/* Convert the local MakeDate value to UTC milliseconds before TimeClip. */
-double rquickjs_browser_local_to_utc(double local_ms);
 uint64_t rquickjs_browser_hrtime_ns(void);
 #endif
 

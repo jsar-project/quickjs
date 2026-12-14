@@ -1269,8 +1269,90 @@ static void sync_module_rejection_tracking(void)
     JS_FreeRuntime(rt);
 }
 
+typedef struct TestClock {
+    int64_t wall_us;
+    uint64_t monotonic_ns;
+    int32_t offset_seconds;
+    int64_t last_second;
+} TestClock;
+
+static int64_t test_date_now(void *opaque)
+{
+    return ((TestClock *)opaque)->wall_us;
+}
+
+static uint64_t test_hrtime(void *opaque)
+{
+    return ((TestClock *)opaque)->monotonic_ns;
+}
+
+static int32_t test_offset(void *opaque, int64_t second)
+{
+    TestClock *clock = opaque;
+    assert(second >= -8640000000000LL && second <= 8640000000000LL);
+    clock->last_second = second;
+    return clock->offset_seconds;
+}
+
+static void check_clock(JSContext *ctx, const char *source)
+{
+    JSValue result = eval(ctx, source);
+    assert(JS_IsBool(result) && JS_VALUE_GET_BOOL(result));
+    JS_FreeValue(ctx, result);
+}
+
+static void host_hooks(void)
+{
+    JSHostHooks hooks = { test_date_now, test_hrtime, test_offset };
+    TestClock a = { 1234567, 4000000, 8 * 3600, 0 };
+    TestClock b = { 9876000, 9000000, -5 * 3600, 0 };
+    JSRuntime *rt1 = JS_NewRuntime();
+    JSRuntime *rt2 = JS_NewRuntime();
+    JSContext *ctx1, *ctx2;
+
+    JS_SetRuntimeOpaque(rt1, &b);
+    JS_SetHostHooks(rt1, &hooks, &a);
+    assert(JS_GetRuntimeOpaque(rt1) == &b);
+    JS_SetHostHooks(rt2, &hooks, &b);
+    memset(&hooks, 0, sizeof(hooks)); /* the runtime owns a copy */
+    ctx1 = JS_NewContext(rt1);
+    ctx2 = JS_NewContext(rt2);
+    a.monotonic_ns += 1250000;
+    check_clock(ctx1, "Date.now() === 1234 && +new Date() === 1234 && "
+                "Date() === new Date(1234).toString() && "
+                "performance.timeOrigin === 4 && performance.now() === 1.25 && "
+                "new Date(0).getTimezoneOffset() === -480 && "
+                "+new Date(1970, 0, 1, 8) === 0 && "
+                "new Date(-1).getHours() === 7");
+    assert(a.last_second == -1); /* floor Unix seconds before the epoch */
+    check_clock(ctx2, "Date.now() === 9876 && performance.timeOrigin === 9 && "
+                "performance.now() === 0 && new Date(0).getHours() === 19 && "
+                "Date.parse('1969-12-31T19:00:00') === 0");
+    check_clock(ctx1, "Date.now() === 1234 && new Date(0).getHours() === 8");
+    JS_FreeContext(ctx1);
+    JS_FreeContext(ctx2);
+
+    /* An offset alone can include seconds and must be applied before TimeClip. */
+    hooks.timezone_offset_seconds = test_offset;
+    a.offset_seconds = 90;
+    JS_SetHostHooks(rt1, &hooks, &a);
+    ctx1 = JS_NewContext(rt1);
+    check_clock(ctx1, "Date.now() !== 1234 && new Date(0).getSeconds() === 30 && "
+                "new Date(0).getTimezoneOffset() === -1.5 && "
+                "+new Date(275760, 8, 13, 0, 1, 30) === 8640000000000000 && "
+                "Number.isNaN(+new Date(2026, 0, 1, 1e100))");
+    JS_FreeContext(ctx1);
+    JS_SetHostHooks(rt2, NULL, NULL);
+    ctx2 = JS_NewContext(rt2);
+    check_clock(ctx2, "Date.now() !== 9876 && Number.isFinite(performance.now())");
+    JS_FreeContext(ctx2);
+    JS_FreeRuntime(rt1);
+    JS_FreeRuntime(rt2);
+}
+
 int main(void)
 {
+    host_hooks();
     cfunctions();
     sync_call();
     async_call();

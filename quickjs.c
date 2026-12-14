@@ -320,6 +320,9 @@ struct JSRuntime {
     JSInterruptHandler *interrupt_handler;
     void *interrupt_opaque;
 
+    JSHostHooks host_hooks;
+    void *host_hooks_opaque;
+
     JSPromiseHook *promise_hook;
     void *promise_hook_opaque;
     // for smuggling the parent promise from js_promise_then
@@ -2110,6 +2113,15 @@ void JS_SetInterruptHandler(JSRuntime *rt, JSInterruptHandler *cb, void *opaque)
 {
     rt->interrupt_handler = cb;
     rt->interrupt_opaque = opaque;
+}
+
+void JS_SetHostHooks(JSRuntime *rt, const JSHostHooks *hooks, void *opaque)
+{
+    if (hooks)
+        rt->host_hooks = *hooks;
+    else
+        memset(&rt->host_hooks, 0, sizeof(rt->host_hooks));
+    rt->host_hooks_opaque = hooks ? opaque : NULL;
 }
 
 void JS_SetCanBlock(JSRuntime *rt, bool can_block)
@@ -54508,6 +54520,47 @@ static int64_t floor_div_int64(int64_t a, int64_t b) {
     return (a - (m + (m < 0) * b)) / b;
 }
 
+/* Seconds east of UTC. The platform helper uses minutes west of UTC. */
+static int64_t timezone_offset_seconds(JSRuntime *rt, int64_t ms)
+{
+    if (!rt->host_hooks.timezone_offset_seconds)
+        return -60LL * getTimezoneOffset(ms);
+    return rt->host_hooks.timezone_offset_seconds(rt->host_hooks_opaque,
+                                                  floor_div_int64(ms, 1000));
+}
+
+/* Probe only instants that a host Date can represent, including when the
+   local calendar value is just outside the TimeClip range. */
+static int64_t host_offset_ms(JSRuntime *rt, int64_t ms)
+{
+    const int64_t limit = 8640000000000000LL;
+    return timezone_offset_seconds(rt, min_int64(limit, max_int64(-limit, ms))) * 1000;
+}
+
+static double local_to_utc(JSRuntime *rt, double tv)
+{
+    if (!rt->host_hooks.timezone_offset_seconds) {
+        int64_t ti = tv < INT64_MIN ? INT64_MIN : tv >= 0x1p63 ? INT64_MAX : (int64_t)tv;
+        return tv + getTimezoneOffset(ti) * 60000;
+    }
+    if (fabs(tv) > 8.64e15 + 86400000)
+        return NAN;
+
+    /* Start with the offset before a nearby transition. In an overlap this
+       chooses the earlier instant. For ordinary dates the first guess fits. */
+    int64_t local_ms = (int64_t)tv;
+    int64_t before = host_offset_ms(rt, local_ms - 86400000);
+    int64_t first = local_ms - before;
+    int64_t offset = host_offset_ms(rt, first);
+    if (offset == before)
+        return first;
+
+    /* If neither candidate maps back to the requested local time, it falls
+       in a gap. Use the pre-transition offset to advance through the gap. */
+    int64_t second = local_ms - offset;
+    return host_offset_ms(rt, second) == offset ? second : first;
+}
+
 static JSValue js_Date_parse(JSContext *ctx, JSValueConst this_val,
                              int argc, JSValueConst *argv);
 
@@ -54589,8 +54642,9 @@ static __exception int get_date_fields(JSContext *ctx, JSValueConst obj,
     } else {
         d = dval;     /* assuming -8.64e15 <= dval <= -8.64e15 */
         if (is_local) {
-            tz = -getTimezoneOffset(d);
-            d += tz * 60000;
+            int64_t offset = timezone_offset_seconds(ctx->rt, d);
+            tz = offset / 60;
+            d += offset * 1000;
         }
     }
 
@@ -54635,7 +54689,7 @@ static double time_clip(double t) {
 
 /* The spec mandates the use of 'double' and it specifies the order
    of the operations */
-static double set_date_fields(double fields[minimum_length(7)], int is_local) {
+static double set_date_fields(JSRuntime *rt, double fields[minimum_length(7)], int is_local) {
     double y, m, dt, ym, mn, day, h, s, milli, time, tv;
     int yi, mi, i;
     int64_t days;
@@ -54687,16 +54741,8 @@ static double set_date_fields(double fields[minimum_length(7)], int is_local) {
         goto out;
 
     /* adjust for local time and clip */
-    if (is_local) {
-#ifdef RQUICKJS_WASM_FREESTANDING
-        /* Looking up the offset as if tv were UTC can select the wrong side
-           of a DST transition. Let the host resolve gaps and overlaps. */
-        tv = rquickjs_browser_local_to_utc(tv);
-#else
-        int64_t ti = tv < INT64_MIN ? INT64_MIN : tv >= 0x1p63 ? INT64_MAX : (int64_t)tv;
-        tv += getTimezoneOffset(ti) * 60000;
-#endif
-    }
+    if (is_local)
+        tv = local_to_utc(rt, tv);
     d = time_clip(tv);
 out:
     JS_X87_FPCW_RESTORE(fpcw);
@@ -54755,7 +54801,7 @@ static JSValue set_date_field(JSContext *ctx, JSValueConst this_val,
         return JS_NAN;
 
     if (argc > 0)
-        d = set_date_fields(fields, is_local);
+        d = set_date_fields(ctx->rt, fields, is_local);
 
     return JS_SetThisTimeValue(ctx, this_val, d);
 }
@@ -54879,7 +54925,9 @@ static JSValue get_date_string(JSContext *ctx, JSValueConst this_val,
 }
 
 /* OS dependent: return the UTC time in ms since 1970. */
-static int64_t date_now(void) {
+static int64_t date_now(JSRuntime *rt) {
+    if (rt->host_hooks.date_now_us)
+        return rt->host_hooks.date_now_us(rt->host_hooks_opaque) / 1000;
     return js__gettimeofday_us() / 1000;
 }
 
@@ -54897,7 +54945,7 @@ static JSValue js_date_constructor(JSContext *ctx, JSValueConst new_target,
     }
     n = argc;
     if (n == 0) {
-        val = date_now();
+        val = date_now(ctx->rt);
     } else if (n == 1) {
         JSValue v, dv;
         if (JS_VALUE_GET_TAG(argv[0]) == JS_TAG_OBJECT) {
@@ -54935,7 +54983,7 @@ static JSValue js_date_constructor(JSContext *ctx, JSValueConst new_target,
             if (i == 0 && fields[0] >= 0 && fields[0] < 100)
                 fields[0] += 1900;
         }
-        val = (i == n) ? set_date_fields(fields, 1) : NAN;
+        val = (i == n) ? set_date_fields(ctx->rt, fields, 1) : NAN;
     }
 has_val:
     rv = js_create_from_ctor(ctx, new_target, JS_CLASS_DATE);
@@ -54973,7 +55021,7 @@ static JSValue js_Date_UTC(JSContext *ctx, JSValueConst this_val,
         if (i == 0 && fields[0] >= 0 && fields[0] < 100)
             fields[0] += 1900;
     }
-    return js_float64(set_date_fields(fields, 0));
+    return js_float64(set_date_fields(ctx->rt, fields, 0));
 }
 
 /* Date string parsing */
@@ -55429,7 +55477,7 @@ static JSValue js_Date_parse(JSContext *ctx, JSValueConst this_val,
         if (valid) {
             for(i = 0; i < 7; i++)
                 fields1[i] = fields[i];
-            d = set_date_fields(fields1, is_local) - fields[8] * 60000;
+            d = set_date_fields(ctx->rt, fields1, is_local) - fields[8] * 60000;
             rv = js_float64(d);
         }
     }
@@ -55441,7 +55489,7 @@ static JSValue js_Date_now(JSContext *ctx, JSValueConst this_val,
                            int argc, JSValueConst *argv)
 {
     // now()
-    return js_int64(date_now());
+    return js_int64(date_now(ctx->rt));
 }
 
 static JSValue js_date_Symbol_toPrimitive(JSContext *ctx, JSValueConst this_val,
@@ -55486,9 +55534,7 @@ static JSValue js_date_getTimezoneOffset(JSContext *ctx, JSValueConst this_val,
         return JS_EXCEPTION;
     if (isnan(v))
         return JS_NAN;
-    else
-        /* assuming -8.64e15 <= v <= -8.64e15 */
-        return js_int64(getTimezoneOffset((int64_t)trunc(v)));
+    return js_float64(-timezone_offset_seconds(ctx->rt, (int64_t)v) / 60.0);
 }
 
 static JSValue js_date_getTime(JSContext *ctx, JSValueConst this_val,
@@ -60029,14 +60075,16 @@ int JS_AddIntrinsicTypedArrays(JSContext *ctx)
 
 /* Performance */
 
-static double js__now_ms(void)
+static double js__now_ms(JSRuntime *rt)
 {
+    if (rt->host_hooks.hrtime_ns)
+        return rt->host_hooks.hrtime_ns(rt->host_hooks_opaque) / 1e6;
     return js__hrtime_ns() / 1e6;
 }
 
 static JSValue js_perf_now(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
-    return js_float64(js__now_ms() - ctx->time_origin);
+    return js_float64(js__now_ms(ctx->rt) - ctx->time_origin);
 }
 
 static const JSCFunctionListEntry js_perf_proto_funcs[] = {
@@ -60045,7 +60093,7 @@ static const JSCFunctionListEntry js_perf_proto_funcs[] = {
 
 int JS_AddPerformance(JSContext *ctx)
 {
-    ctx->time_origin = js__now_ms();
+    ctx->time_origin = js__now_ms(ctx->rt);
 
     JSValue performance = JS_NewObject(ctx);
     JS_SetPropertyFunctionList(ctx, performance, js_perf_proto_funcs, countof(js_perf_proto_funcs));
