@@ -12,6 +12,26 @@ This project is a _fork_ of the [original QuickJS project] by Fabrice Bellard an
 Head over to the [project website] for instructions on how to get started and more
 documentation.
 
+## Runtime host hooks
+
+An embedder can override the wall clock for `Date`, the monotonic clock for
+`performance`, or the local time zone independently on each runtime. Install
+the hooks before creating contexts so the performance clock keeps the same origin.
+
+```c
+JSHostHooks hooks = { 0 };
+hooks.timezone_offset_seconds = my_offset_at;
+JS_SetHostHooks(rt, &hooks, opaque);
+```
+
+The runtime copies the table and borrows `opaque`. Omitted hooks use platform
+defaults. Pass `NULL` for the table to restore all defaults.
+
+`my_offset_at(opaque, unix_seconds)` returns seconds east of UTC at that instant.
+QuickJS chooses the earlier instant for a repeated time and advances skipped
+times by the size of the gap. See the [Wasm embedder](tests/wasm-date.c) and
+[JavaScript host](tests/wasm-date.mjs) for an example using the host's `Date`.
+
 ## Zephyr
 
 QuickJS can use Zephyr's libc and native synchronization primitives, including 64-bit Atomics on

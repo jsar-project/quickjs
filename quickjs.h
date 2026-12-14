@@ -525,6 +525,19 @@ JS_EXTERN JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque);
 JS_EXTERN void JS_FreeRuntime(JSRuntime *rt);
 JS_EXTERN void *JS_GetRuntimeOpaque(JSRuntime *rt);
 JS_EXTERN void JS_SetRuntimeOpaque(JSRuntime *rt, void *opaque);
+
+typedef struct JSHostHooks {
+    int64_t (*date_now_us)(void *opaque); /* microseconds since the Unix epoch */
+    uint64_t (*hrtime_ns)(void *opaque); /* monotonic nanoseconds */
+    /* Seconds east of UTC at the given Unix second, strictly within +/-24h. */
+    int32_t (*timezone_offset_seconds)(void *opaque, int64_t unix_seconds);
+} JSHostHooks;
+
+/* The runtime copies the table and borrows opaque. NULL entries use platform
+   defaults. Pass NULL for hooks to reset all entries. Install before creating
+   contexts so performance.timeOrigin and performance.now use the same clock. */
+JS_EXTERN void JS_SetHostHooks(JSRuntime *rt, const JSHostHooks *hooks, void *opaque);
+
 JS_EXTERN int JS_AddRuntimeFinalizer(JSRuntime *rt,
                                      JSRuntimeFinalizer *finalizer, void *arg);
 typedef void JS_MarkFunc(JSRuntime *rt, JSGCObjectHeader *gp);
