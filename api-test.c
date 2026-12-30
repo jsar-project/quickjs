@@ -505,6 +505,30 @@ static void runtime_cstring_free(void)
     JS_FreeRuntime(rt);
 }
 
+static void cstring_allocation_failure(void)
+{
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSMemoryUsage before, after;
+    size_t len = 1;
+
+    JS_ComputeMemoryUsage(rt, &before);
+    JSValue v = JS_NewStringUTF16(ctx, (uint16_t[]){0x100}, 1);
+    assert(JS_IsString(v));
+    JS_SetMemoryLimit(rt, 1);
+    const char *s = JS_ToCStringLen(ctx, &len, v);
+    JS_SetMemoryLimit(rt, SIZE_MAX);
+    assert(!s && len == 0);
+    assert(JS_HasException(ctx));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, v);
+    /* The conversion must drop its temporary reference on failure. */
+    JS_ComputeMemoryUsage(rt, &after);
+    assert(after.malloc_count == before.malloc_count);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 static void utf16_string(void)
 {
     JSRuntime *rt = JS_NewRuntime();
@@ -939,6 +963,19 @@ static void slice_string_tocstring(void)
     assert(strlen(str) == 16382);
     JS_FreeCString(ctx, str);
     JS_FreeValue(ctx, ret);
+
+    /* Releasing a wide slice must not write a reference count into its parent. */
+    ret = eval(ctx, "const parent = '\\u0100\\u0101'.repeat(1024); parent.slice(32, -1)");
+    assert(JS_IsString(ret));
+    size_t len;
+    const uint16_t *u = JS_ToCStringLenUTF16(ctx, &len, ret);
+    JS_FreeValue(ctx, ret);
+    assert(u && len == 2015);
+    assert(u[0] == 0x100 && u[1] == 0x101 && u[len - 1] == 0x100);
+    JS_FreeCStringUTF16(ctx, u);
+    ret = eval(ctx, "parent === '\\u0100\\u0101'.repeat(1024)");
+    assert(JS_IsBool(ret) && JS_VALUE_GET_BOOL(ret));
+    JS_FreeValue(ctx, ret);
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
 }
@@ -1362,6 +1399,7 @@ int main(void)
     module_serde();
     distinct_import_requests();
     runtime_cstring_free();
+    cstring_allocation_failure();
     utf16_string();
     weak_map_gc_check();
     promise_hook();
