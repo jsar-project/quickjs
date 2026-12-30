@@ -13,7 +13,3 @@ CMakeUserPresets.json
 fuzz
 .vscode/
 microbench*.txt
-
-# Cargo source package
-/Cargo.lock
-/target/
