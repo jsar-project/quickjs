@@ -1,0 +1,12 @@
+[package]
+name = "quickjs-src"
+version = "0.14.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/jsar-project/quickjs"
+description = "QuickJS C sources for embedders with their own build configuration"
+publish = false
+include = ["quickjs-src.rs", "LICENSE", "/*.h", "/quickjs.c", "/dtoa.c", "/libregexp.c", "/libunicode.c"]
+
+[lib]
+path = "quickjs-src.rs"
