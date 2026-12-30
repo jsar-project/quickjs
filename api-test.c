@@ -382,6 +382,58 @@ static void module_serde(void)
     JS_FreeRuntime(rt);
 }
 
+static void module_function_source(void)
+{
+    enum { padding = 65536 };
+    static const char code[] =
+        "/*%*s*/ function outer() { return () => { /*%*s*/ return 42; }; }"
+        "const inner = '() => { /*' + ' '.repeat(%d) + '*/ return 42; }';"
+        "if (outer().toString() !== inner ||"
+        "    outer.toString() !== 'function outer() { return ' + inner + '; }')"
+        "    throw new Error('incorrect function source');";
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSMemoryUsage before, after;
+    size_t cap = 2 * padding + sizeof(code);
+    char *src = malloc(cap);
+    assert(src);
+    int n = snprintf(src, cap, code, padding, "", padding, "", padding);
+    assert(n > 0 && (size_t)n < cap);
+
+    JS_ComputeMemoryUsage(rt, &before);
+    JSValue mod = JS_Eval(ctx, src, n, "nested.mjs",
+                          JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+    assert(JS_IsModule(mod));
+    memset(src, 'x', n); // The caller may reuse the input immediately.
+    JS_ComputeMemoryUsage(rt, &after);
+    // Dump-enabled builds keep separate NUL-terminated copies.
+    JS_SetDumpFlags(rt, JS_DUMP_BYTECODE_FINAL);
+    if (!JS_GetDumpFlags(rt)) {
+        int64_t retained = after.memory_used_size - before.memory_used_size;
+        assert(retained >= padding && retained < 2 * padding);
+    }
+    JS_SetDumpFlags(rt, 0);
+
+    size_t size;
+    uint8_t *buf = JS_WriteObject(ctx, &size, mod, JS_WRITE_OBJ_BYTECODE);
+    assert(buf);
+    free(src);
+    JSValue ret = JS_EvalFunction(ctx, mod);
+    assert(JS_IsPromise(ret) && JS_PromiseState(ctx, ret) == JS_PROMISE_FULFILLED);
+    JS_FreeValue(ctx, ret);
+    JS_FreeContext(ctx);
+
+    ctx = JS_NewContext(rt);
+    mod = JS_ReadObject(ctx, buf, size, JS_READ_OBJ_BYTECODE);
+    js_free(ctx, buf);
+    assert(JS_IsModule(mod));
+    ret = JS_EvalFunction(ctx, mod);
+    assert(JS_IsPromise(ret) && JS_PromiseState(ctx, ret) == JS_PROMISE_FULFILLED);
+    JS_FreeValue(ctx, ret);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 static int typed_requests, plain_requests;
 
 static char *attribute_normalize(JSContext *ctx, const char *base,
@@ -1397,6 +1449,7 @@ int main(void)
     raw_context_global_var();
     is_array();
     module_serde();
+    module_function_source();
     distinct_import_requests();
     runtime_cstring_free();
     cstring_allocation_failure();

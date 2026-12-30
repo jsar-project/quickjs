@@ -814,6 +814,7 @@ typedef struct JSFunctionBytecode {
     int pc2line_len;
     uint8_t *pc2line_buf;
     char *source;
+    JSString *source_owner; /* shared UTF-8 bytes, source is a length-delimited span */
 } JSFunctionBytecode;
 
 typedef struct JSBoundFunction {
@@ -7160,8 +7161,12 @@ static void compute_bytecode_size(JSFunctionBytecode *b, JSMemoryUsage_helper *h
     if (b->byte_code_buf) {
         hp->js_func_code_size += b->byte_code_len;
     }
-    memory_used_count++;
-    js_func_size += b->source_len + 1;
+    if (b->source_owner) {
+        compute_jsstring_size(b->source_owner, hp);
+    } else if (b->source) {
+        memory_used_count++;
+        js_func_size += b->source_len + 1;
+    }
     if (b->pc2line_len) {
         memory_used_count++;
         hp->js_func_pc2line_count += 1;
@@ -21618,6 +21623,7 @@ typedef struct JSFunctionDef {
     DynBuf pc2line;
 
     char *source;  /* raw source, utf-8 encoded */
+    const uint8_t *module_source; /* borrowed until js_create_function */
     int source_len;
 
     JSModuleDef *module; /* != NULL when parsing a module */
@@ -21668,6 +21674,9 @@ typedef struct JSParseState {
     JSFunctionDef *cur_func;
     bool is_module; /* parsing a module */
     bool allow_html_comments;
+    uint64_t function_source_bytes;
+    const uint8_t *source_start, *source_end;
+    JSString *source_owner;
 } JSParseState;
 
 typedef struct JSOpCode {
@@ -24751,6 +24760,32 @@ static __exception int js_parse_class_default_ctor(JSParseState *s,
 }
 
 
+static __exception int js_save_function_source(JSParseState *s, JSFunctionDef *fd,
+                                               const uint8_t *start, const uint8_t *end)
+{
+    /* An explicit constructor's source is replaced by the entire class.
+       Bytecode dumps need individually NUL-terminated copies. */
+#ifndef ENABLE_DUMPS
+    if (s->is_module && s->buf_end - s->buf_start >= 65536 &&
+        s->buf_end - s->buf_start <= JS_STRING_LEN_MAX) {
+        s->function_source_bytes -= fd->source_len;
+        fd->module_source = start;
+        fd->source_len = end - start;
+        s->function_source_bytes += fd->source_len;
+        /* An enclosing function (or class) is recorded after its children. */
+        if (!s->source_start || start < s->source_start)
+            s->source_start = start;
+        if (!s->source_end || end > s->source_end)
+            s->source_end = end;
+        return 0;
+    }
+#endif
+    js_free(s->ctx, fd->source);
+    fd->source_len = end - start;
+    fd->source = js_strndup(s->ctx, (const char *)start, fd->source_len);
+    return fd->source ? 0 : -1;
+}
+
 static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
                                       JSParseExportEnum export_flag)
 {
@@ -25162,10 +25197,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
     put_u32(fd->byte_code.buf + ctor_cpool_offset, ctor_fd->parent_cpool_idx);
 
     /* store the class source code in the constructor. */
-    js_free(ctx, ctor_fd->source);
-    ctor_fd->source_len = s->buf_ptr - class_start_ptr;
-    ctor_fd->source = js_strndup(ctx, (const char *)class_start_ptr, ctor_fd->source_len);
-    if (!ctor_fd->source)
+    if (js_save_function_source(s, ctor_fd, class_start_ptr, s->buf_ptr))
         goto fail;
 
     /* consume the '}' */
@@ -35489,14 +35521,21 @@ static int add_module_variables(JSContext *ctx, JSFunctionDef *fd)
 /* create a function object from a function definition. The function
    definition is freed. All the child functions are also created. It
    must be done this way to resolve all the variables. */
-static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
+static JSValue js_create_function(JSParseState *s, JSFunctionDef *fd)
 {
+    JSContext *ctx = s->ctx;
     JSValue func_obj;
     JSFunctionBytecode *b;
     struct list_head *el, *el1;
     int stack_size, scope, idx;
     int function_size, byte_code_offset, cpool_offset;
     int closure_var_offset, vardefs_offset;
+
+    if (fd->module_source && !s->source_owner) {
+        fd->source = js_strndup(ctx, (const char *)fd->module_source, fd->source_len);
+        if (!fd->source)
+            goto fail;
+    }
 
     /* recompute scope linkage */
     for (scope = 0; scope < fd->scope_count; scope++) {
@@ -35546,7 +35585,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
 
         fd1 = list_entry(el, JSFunctionDef, link);
         cpool_idx = fd1->parent_cpool_idx;
-        func_obj = js_create_function(ctx, fd1);
+        func_obj = js_create_function(s, fd1);
         if (JS_IsException(func_obj))
             goto fail;
         /* save it in the constant pool */
@@ -35644,7 +35683,13 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     if (!b->pc2line_buf)
         b->pc2line_buf = fd->pc2line.buf;
     b->pc2line_len = fd->pc2line.size;
-    b->source = fd->source;
+    if (fd->module_source && s->source_owner) {
+        b->source_owner = s->source_owner;
+        b->source_owner->header.ref_count++;
+        b->source = (char *)str8(b->source_owner) + (fd->module_source - s->source_start);
+    } else {
+        b->source = fd->source;
+    }
     b->source_len = fd->source_len;
 
     if (fd->scopes != fd->def_scope_array)
@@ -35718,7 +35763,10 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
     JS_FreeAtomRT(rt, b->func_name);
     JS_FreeAtomRT(rt, b->filename);
     js_free_rt(rt, b->pc2line_buf);
-    js_free_rt(rt, b->source);
+    if (b->source_owner)
+        js_free_string(rt, b->source_owner);
+    else
+        js_free_rt(rt, b->source);
 
     remove_gc_object(&b->header);
     if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && b->header.ref_count != 0) {
@@ -36316,9 +36364,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
             /* save the function source code */
             /* the end of the function source code is after the last
                 token of the function source stored into s->last_ptr */
-            fd->source_len = s->last_ptr - ptr;
-            fd->source = js_strndup(ctx, (const char *)ptr, fd->source_len);
-            if (!fd->source)
+            if (js_save_function_source(s, fd, ptr, s->last_ptr))
                 goto fail;
 
             goto done;
@@ -36343,9 +36389,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
     }
 
     /* save the function source code */
-    fd->source_len = s->buf_ptr - ptr;
-    fd->source = js_strndup(ctx, (const char *)ptr, fd->source_len);
-    if (!fd->source)
+    if (js_save_function_source(s, fd, ptr, s->buf_ptr))
         goto fail;
 
     if (next_token(s)) {
@@ -36692,8 +36736,21 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     if (m != NULL)
         m->has_tla = fd->has_await;
 
+    /* A bundle may also contain large assets outside its functions. Do not
+       pin those bytes or let them defeat sharing of the nested ranges. */
+    if (s->source_start) {
+        size_t span = s->source_end - s->source_start;
+        if (s->function_source_bytes > span + sizeof(JSString)) {
+            JSValue source = js_new_string8_len(ctx, (const char *)s->source_start, span);
+            if (JS_IsException(source))
+                goto fail;
+            s->source_owner = JS_VALUE_GET_STRING(source);
+        }
+    }
     /* create the function object and all the enclosed functions */
-    fun_obj = js_create_function(ctx, fd);
+    fun_obj = js_create_function(s, fd);
+    if (s->source_owner)
+        js_free_string(ctx->rt, s->source_owner);
     if (JS_IsException(fun_obj))
         goto fail1;
     /* Could add a flag to avoid resolution if necessary */
