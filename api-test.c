@@ -382,6 +382,58 @@ static void module_serde(void)
     JS_FreeRuntime(rt);
 }
 
+static void module_function_source(void)
+{
+    enum { padding = 65536 };
+    static const char code[] =
+        "/*%*s*/ function outer() { return () => { /*%*s*/ return 42; }; }"
+        "const inner = '() => { /*' + ' '.repeat(%d) + '*/ return 42; }';"
+        "if (outer().toString() !== inner ||"
+        "    outer.toString() !== 'function outer() { return ' + inner + '; }')"
+        "    throw new Error('incorrect function source');";
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSMemoryUsage before, after;
+    size_t cap = 2 * padding + sizeof(code);
+    char *src = malloc(cap);
+    assert(src);
+    int n = snprintf(src, cap, code, padding, "", padding, "", padding);
+    assert(n > 0 && (size_t)n < cap);
+
+    JS_ComputeMemoryUsage(rt, &before);
+    JSValue mod = JS_Eval(ctx, src, n, "nested.mjs",
+                          JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+    assert(JS_IsModule(mod));
+    memset(src, 'x', n); // The caller may reuse the input immediately.
+    JS_ComputeMemoryUsage(rt, &after);
+    // Dump-enabled builds keep separate NUL-terminated copies.
+    JS_SetDumpFlags(rt, JS_DUMP_BYTECODE_FINAL);
+    if (!JS_GetDumpFlags(rt)) {
+        int64_t retained = after.memory_used_size - before.memory_used_size;
+        assert(retained >= padding && retained < 2 * padding);
+    }
+    JS_SetDumpFlags(rt, 0);
+
+    size_t size;
+    uint8_t *buf = JS_WriteObject(ctx, &size, mod, JS_WRITE_OBJ_BYTECODE);
+    assert(buf);
+    free(src);
+    JSValue ret = JS_EvalFunction(ctx, mod);
+    assert(JS_IsPromise(ret) && JS_PromiseState(ctx, ret) == JS_PROMISE_FULFILLED);
+    JS_FreeValue(ctx, ret);
+    JS_FreeContext(ctx);
+
+    ctx = JS_NewContext(rt);
+    mod = JS_ReadObject(ctx, buf, size, JS_READ_OBJ_BYTECODE);
+    js_free(ctx, buf);
+    assert(JS_IsModule(mod));
+    ret = JS_EvalFunction(ctx, mod);
+    assert(JS_IsPromise(ret) && JS_PromiseState(ctx, ret) == JS_PROMISE_FULFILLED);
+    JS_FreeValue(ctx, ret);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 static int typed_requests, plain_requests;
 
 static char *attribute_normalize(JSContext *ctx, const char *base,
@@ -501,6 +553,30 @@ static void runtime_cstring_free(void)
         JS_FreeCStringRT(rt, s);
         JS_FreeValue(ctx, ret);
     }
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+static void cstring_allocation_failure(void)
+{
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSMemoryUsage before, after;
+    size_t len = 1;
+
+    JS_ComputeMemoryUsage(rt, &before);
+    JSValue v = JS_NewStringUTF16(ctx, (uint16_t[]){0x100}, 1);
+    assert(JS_IsString(v));
+    JS_SetMemoryLimit(rt, 1);
+    const char *s = JS_ToCStringLen(ctx, &len, v);
+    JS_SetMemoryLimit(rt, SIZE_MAX);
+    assert(!s && len == 0);
+    assert(JS_HasException(ctx));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, v);
+    /* The conversion must drop its temporary reference on failure. */
+    JS_ComputeMemoryUsage(rt, &after);
+    assert(after.malloc_count == before.malloc_count);
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
 }
@@ -939,6 +1015,19 @@ static void slice_string_tocstring(void)
     assert(strlen(str) == 16382);
     JS_FreeCString(ctx, str);
     JS_FreeValue(ctx, ret);
+
+    /* Releasing a wide slice must not write a reference count into its parent. */
+    ret = eval(ctx, "const parent = '\\u0100\\u0101'.repeat(1024); parent.slice(32, -1)");
+    assert(JS_IsString(ret));
+    size_t len;
+    const uint16_t *u = JS_ToCStringLenUTF16(ctx, &len, ret);
+    JS_FreeValue(ctx, ret);
+    assert(u && len == 2015);
+    assert(u[0] == 0x100 && u[1] == 0x101 && u[len - 1] == 0x100);
+    JS_FreeCStringUTF16(ctx, u);
+    ret = eval(ctx, "parent === '\\u0100\\u0101'.repeat(1024)");
+    assert(JS_IsBool(ret) && JS_VALUE_GET_BOOL(ret));
+    JS_FreeValue(ctx, ret);
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
 }
@@ -1360,8 +1449,10 @@ int main(void)
     raw_context_global_var();
     is_array();
     module_serde();
+    module_function_source();
     distinct_import_requests();
     runtime_cstring_free();
+    cstring_allocation_failure();
     utf16_string();
     weak_map_gc_check();
     promise_hook();
