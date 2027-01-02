@@ -12,6 +12,12 @@ This project is a _fork_ of the [original QuickJS project] by Fabrice Bellard an
 Head over to the [project website] for instructions on how to get started and more
 documentation.
 
+## Signals
+
+Standard contexts include `Signal.State` and `Signal.Computed` in scripts and
+modules. See [Native signals](SIGNALS.md) for observation, disposal, a C
+embedding example and benchmark results.
+
 ## Runtime host hooks
 
 An embedder can override the wall clock for `Date`, the monotonic clock for

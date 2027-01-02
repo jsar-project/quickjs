@@ -200,6 +200,9 @@ enum {
     JS_CLASS_DOM_EXCEPTION,
     JS_CLASS_CALL_SITE,
     JS_CLASS_RAWJSON,
+    JS_CLASS_SIGNAL_STATE,
+    JS_CLASS_SIGNAL_COMPUTED,
+    JS_CLASS_SIGNAL_SUBSCRIPTION,
 
     JS_CLASS_INIT_COUNT, /* last entry for predefined classes */
 };
@@ -319,6 +322,9 @@ struct JSRuntime {
 
     JSInterruptHandler *interrupt_handler;
     void *interrupt_opaque;
+
+    struct JSSignal *current_signal;
+    bool flushing_signals;
 
     JSHostHooks host_hooks;
     void *host_hooks_opaque;
@@ -539,6 +545,7 @@ struct JSContext {
     /* when the counter reaches zero, JSRutime.interrupt_handler is called */
     int interrupt_counter;
 
+    struct list_head signal_queue;
     struct list_head loaded_modules; /* list of JSModuleDef.link */
 
     /* if NULL, RegExp compilation is not supported */
@@ -2538,6 +2545,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     ctx->error_back_trace = JS_UNDEFINED;
     ctx->error_prepare_stack = JS_UNDEFINED;
     ctx->error_stack_trace_limit = js_int32(10);
+    init_list_head(&ctx->signal_queue);
     init_list_head(&ctx->loaded_modules);
 
     if (JS_AddIntrinsicBasicObjects(ctx)) {
@@ -2546,6 +2554,8 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     }
     return ctx;
 }
+
+static int js_add_signal(JSContext *ctx);
 
 JSContext *JS_NewContext(JSRuntime *rt)
 {
@@ -2565,7 +2575,8 @@ JSContext *JS_NewContext(JSRuntime *rt)
         JS_AddIntrinsicPromise(ctx) ||
         JS_AddIntrinsicWeakRef(ctx) ||
         JS_AddIntrinsicAToB(ctx) ||
-        JS_AddPerformance(ctx)) {
+        JS_AddPerformance(ctx) ||
+        js_add_signal(ctx)) {
         JS_FreeContext(ctx);
         return NULL;
     }
@@ -51235,6 +51246,361 @@ static const JSCFunctionListEntry js_symbol_funcs[] = {
     JS_PROP_SYMBOL_DEF("unscopables", JS_ATOM_Symbol_unscopables, 0),
     JS_PROP_SYMBOL_DEF("asyncIterator", JS_ATOM_Symbol_asyncIterator, 0),
 };
+
+/* Native signals. Only consumers own edges. Removing a source's list
+   head also works when cycle collection finalizes the source first. */
+typedef struct JSSignal JSSignal;
+
+typedef struct JSSignalEdge {
+    JSValue source;
+    JSSignal *consumer;
+    struct list_head link; /* weak, in source->users */
+    struct JSSignalEdge *next;
+} JSSignalEdge;
+
+struct JSSignal {
+    JSValue value, callback;
+    struct list_head users;
+    JSSignalEdge *sources;
+    JSContext *watch_ctx; /* subscriptions only */
+    union {
+        JSSignal *next_dirty;
+        JSSignalEdge *spare; /* detached storage during evaluation */
+        struct list_head pending;
+    } u;
+    bool evaluating, valid, dirty;
+};
+
+static void js_signal_disconnect(JSRuntime *rt, JSSignal *s, bool recycle)
+{
+    JSSignalEdge *e;
+
+    while ((e = s->sources) != NULL) {
+        s->sources = e->next;
+        list_del(&e->link);
+        JS_FreeValueRT(rt, e->source);
+        if (recycle) {
+            e->next = s->u.spare;
+            s->u.spare = e;
+        } else {
+            js_free_rt(rt, e);
+        }
+    }
+}
+
+static void js_signal_clear(JSRuntime *rt, JSSignal *s)
+{
+    if (s->watch_ctx) {
+        list_del(&s->u.pending);
+        JS_FreeContext(s->watch_ctx);
+        s->watch_ctx = NULL;
+    }
+    js_signal_disconnect(rt, s, false);
+    JS_FreeValueRT(rt, s->callback);
+    s->callback = JS_UNDEFINED;
+    JS_FreeValueRT(rt, s->value);
+    s->value = JS_UNDEFINED;
+}
+
+static void js_signal_finalizer(JSRuntime *rt, JSValueConst val)
+{
+    JSSignal *s = JS_VALUE_GET_OBJ(val)->u.opaque;
+
+    if (s) {
+        list_del(&s->users);
+        js_signal_clear(rt, s);
+        js_free_rt(rt, s);
+    }
+}
+
+static void js_signal_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark_func)
+{
+    JSSignal *s = JS_VALUE_GET_OBJ(val)->u.opaque;
+    JSSignalEdge *e;
+
+    if (!s)
+        return;
+    if (s->watch_ctx)
+        mark_func(rt, &s->watch_ctx->header);
+    JS_MarkValue(rt, s->callback, mark_func);
+    JS_MarkValue(rt, s->value, mark_func);
+    for (e = s->sources; e; e = e->next)
+        JS_MarkValue(rt, e->source, mark_func);
+}
+
+static JSValue js_signal_new(JSContext *ctx, JSValueConst new_target,
+                             int class_id, JSValueConst value, JSValueConst cb)
+{
+    JSValue obj;
+    JSSignal *s;
+
+    obj = js_create_from_ctor(ctx, new_target, class_id);
+    if (JS_IsException(obj))
+        return obj;
+    s = js_mallocz(ctx, sizeof(*s));
+    if (!s) {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
+    init_list_head(&s->users);
+    s->value = js_dup(value);
+    s->callback = js_dup(cb);
+    JS_SetOpaqueInternal(obj, s);
+    return obj;
+}
+
+static JSValue js_signal_constructor(JSContext *ctx, JSValueConst new_target,
+                                     int argc, JSValueConst *argv, int class_id)
+{
+    if (class_id == JS_CLASS_SIGNAL_STATE)
+        return js_signal_new(ctx, new_target, class_id, argv[0], JS_UNDEFINED);
+    if (!JS_IsFunction(ctx, argv[0]))
+        return JS_ThrowTypeError(ctx, "expected a computation");
+    return js_signal_new(ctx, new_target, class_id, JS_UNDEFINED, argv[0]);
+}
+
+static int js_signal_track(JSContext *ctx, JSSignal *consumer,
+                           JSValueConst obj, JSSignal *source)
+{
+    JSSignalEdge *e;
+
+    for (e = consumer->sources; e; e = e->next) {
+        if (JS_VALUE_GET_OBJ(e->source) == JS_VALUE_GET_OBJ(obj))
+            return 0;
+    }
+    if (consumer->evaluating && consumer->u.spare) {
+        e = consumer->u.spare;
+        consumer->u.spare = e->next;
+    } else {
+        e = js_malloc(ctx, sizeof(*e));
+        if (!e) {
+            consumer->valid = false;
+            return -1;
+        }
+    }
+    e->source = js_dup(obj);
+    e->consumer = consumer;
+    e->next = consumer->sources;
+    consumer->sources = e;
+    list_add_tail(&e->link, &source->users);
+    return 0;
+}
+
+static JSValue js_signal_get(JSContext *ctx, JSValueConst this_val,
+                             int argc, JSValueConst *argv, int class_id)
+{
+    JSSignal *s = JS_GetOpaque2(ctx, this_val, class_id);
+    JSSignal *parent = ctx->rt->current_signal;
+    JSValue value;
+
+    if (!s)
+        return JS_EXCEPTION;
+    if (s->evaluating)
+        return JS_ThrowTypeError(ctx, "cyclic signal computation");
+    if (parent && js_signal_track(ctx, parent, this_val, s))
+        return JS_EXCEPTION;
+    if (class_id == JS_CLASS_SIGNAL_STATE || s->valid)
+        return js_dup(s->value);
+
+    s->u.spare = NULL;
+    js_signal_disconnect(ctx->rt, s, true);
+    s->evaluating = true;
+    s->valid = true;
+    s->dirty = false;
+    ctx->rt->current_signal = s;
+    value = JS_Call(ctx, s->callback, JS_UNDEFINED, 0, NULL);
+    ctx->rt->current_signal = parent;
+    s->evaluating = false;
+    while (s->u.spare) {
+        JSSignalEdge *e = s->u.spare;
+        s->u.spare = e->next;
+        js_free(ctx, e);
+    }
+    /* Keep reads before a throw so a later write can notify observers.
+       A parent catching a failed read must also retry on its next pull. */
+    if (JS_IsException(value))
+        s->valid = false;
+    if (!s->valid && parent)
+        parent->valid = false;
+    set_value(ctx, &s->value, s->valid ? js_dup(value) : JS_UNDEFINED);
+    return value;
+}
+
+/* No calls or allocations while walking weak edges. The dirty bit
+   bounds work in diamonds and the intrusive stack handles deep graphs. */
+static void js_signal_invalidate(JSSignal *s)
+{
+    JSSignal *stack = NULL, *user;
+    struct list_head *el;
+
+    for (;;) {
+        list_for_each(el, &s->users) {
+            user = list_entry(el, JSSignalEdge, link)->consumer;
+            if (user->watch_ctx) {
+                if (list_empty(&user->u.pending))
+                    list_add_tail(&user->u.pending, &user->watch_ctx->signal_queue);
+            } else if (!user->dirty) {
+                user->valid = false;
+                user->dirty = true;
+                user->u.next_dirty = stack;
+                stack = user;
+            }
+        }
+        if (!stack)
+            break;
+        s = stack;
+        stack = s->u.next_dirty;
+    }
+}
+
+static JSValue js_signal_set(JSContext *ctx, JSValueConst this_val,
+                             int argc, JSValueConst *argv)
+{
+    JSSignal *s = JS_GetOpaque2(ctx, this_val, JS_CLASS_SIGNAL_STATE);
+
+    if (!s)
+        return JS_EXCEPTION;
+    if (ctx->rt->current_signal)
+        return JS_ThrowTypeError(ctx, "cannot write during a computation");
+    if (!js_same_value(ctx, s->value, argv[0])) {
+        set_value(ctx, &s->value, js_dup(argv[0]));
+        js_signal_invalidate(s);
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue js_signal_watch(JSContext *ctx, JSValueConst this_val,
+                               int argc, JSValueConst *argv)
+{
+    JSSignal *s, *source;
+    JSValue obj;
+
+    source = JS_GetOpaque(argv[0], JS_CLASS_SIGNAL_STATE);
+    if (!source)
+        source = JS_GetOpaque(argv[0], JS_CLASS_SIGNAL_COMPUTED);
+    if (!source || !JS_IsFunction(ctx, argv[1]))
+        return JS_ThrowTypeError(ctx, "expected a signal and a callback");
+    obj = js_signal_new(ctx, JS_UNDEFINED, JS_CLASS_SIGNAL_SUBSCRIPTION,
+                        JS_UNDEFINED, argv[1]);
+    if (JS_IsException(obj))
+        return obj;
+    s = JS_VALUE_GET_OBJ(obj)->u.opaque;
+    s->watch_ctx = JS_DupContext(ctx);
+    init_list_head(&s->u.pending);
+    if (js_signal_track(ctx, s, argv[0], source)) {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
+    return obj;
+}
+
+static JSValue js_signal_dispose(JSContext *ctx, JSValueConst this_val,
+                                 int argc, JSValueConst *argv)
+{
+    JSSignal *s = JS_GetOpaque2(ctx, this_val, JS_CLASS_SIGNAL_SUBSCRIPTION);
+
+    if (!s)
+        return JS_EXCEPTION;
+    js_signal_clear(ctx->rt, s);
+    return JS_UNDEFINED;
+}
+
+static JSValue js_signal_flush(JSContext *ctx, JSValueConst this_val,
+                               int argc, JSValueConst *argv)
+{
+    struct list_head end, *queue = &ctx->signal_queue;
+    JSValue cb, ret = JS_UNDEFINED;
+    JSSignal *s;
+
+    if (ctx->rt->current_signal || ctx->rt->flushing_signals)
+        return JS_ThrowTypeError(ctx, "cannot reenter signal delivery");
+    ctx->rt->flushing_signals = true;
+    /* A callback can dispose any entry (even itself), throw, run GC or
+       enqueue more work. Leave new entries for the next flush. */
+    list_add_tail(&end, queue);
+    while (queue->next != &end) {
+        s = list_entry(queue->next, JSSignal, u.pending);
+        list_del(&s->u.pending);
+        init_list_head(&s->u.pending);
+        cb = js_dup(s->callback);
+        ret = JS_Call(ctx, cb, JS_UNDEFINED, 0, NULL);
+        JS_FreeValue(ctx, cb);
+        if (JS_IsException(ret))
+            break;
+        JS_FreeValue(ctx, ret);
+    }
+    list_del(&end);
+    ctx->rt->flushing_signals = false;
+    return JS_IsException(ret) ? JS_EXCEPTION : JS_UNDEFINED;
+}
+
+static const JSCFunctionListEntry js_signal_funcs[] = {
+    JS_CFUNC_DEF("watch", 2, js_signal_watch),
+    JS_CFUNC_DEF("flush", 0, js_signal_flush),
+};
+
+static const JSCFunctionListEntry js_signal_state_proto_funcs[] = {
+    JS_CFUNC_MAGIC_DEF("get", 0, js_signal_get, JS_CLASS_SIGNAL_STATE),
+    JS_CFUNC_DEF("set", 1, js_signal_set),
+};
+
+static const JSCFunctionListEntry js_signal_computed_proto_funcs[] = {
+    JS_CFUNC_MAGIC_DEF("get", 0, js_signal_get, JS_CLASS_SIGNAL_COMPUTED),
+};
+
+static const JSCFunctionListEntry js_signal_subscription_proto_funcs[] = {
+    JS_CFUNC_DEF("dispose", 0, js_signal_dispose),
+};
+
+static int js_add_signal(JSContext *ctx)
+{
+    static const JSClassDef classes[] = {
+        { "State", js_signal_finalizer, js_signal_mark },
+        { "Computed", js_signal_finalizer, js_signal_mark },
+        { "Subscription", js_signal_finalizer, js_signal_mark },
+    };
+    JSCFunctionType ft = { .constructor_magic = js_signal_constructor };
+    JSValue ns, proto, ctor;
+    int i, id;
+
+    for (i = 0; i < countof(classes); i++) {
+        id = JS_CLASS_SIGNAL_STATE + i;
+        if (!JS_IsRegisteredClass(ctx->rt, id) &&
+            JS_NewClass(ctx->rt, id, &classes[i]))
+            return -1;
+    }
+    proto = JS_NewObject(ctx);
+    if (JS_IsException(proto))
+        return -1;
+    JS_SetClassProto(ctx, JS_CLASS_SIGNAL_SUBSCRIPTION, proto);
+    if (JS_SetPropertyFunctionList(ctx, proto, js_signal_subscription_proto_funcs,
+                                   countof(js_signal_subscription_proto_funcs)))
+        return -1;
+    ns = JS_NewObject(ctx);
+    if (JS_IsException(ns))
+        return -1;
+    if (JS_SetPropertyFunctionList(ctx, ns, js_signal_funcs, countof(js_signal_funcs)))
+        goto fail;
+    for (i = 0; i < 2; i++) {
+        id = JS_CLASS_SIGNAL_STATE + i;
+        ctor = JS_NewCConstructor(ctx, id, classes[i].class_name, ft.generic, 1,
+                                  JS_CFUNC_constructor_magic, id, JS_UNDEFINED,
+                                  NULL, 0,
+                                  i ? js_signal_computed_proto_funcs : js_signal_state_proto_funcs,
+                                  i ? countof(js_signal_computed_proto_funcs) : countof(js_signal_state_proto_funcs),
+                                  JS_NEW_CTOR_NO_GLOBAL);
+        if (JS_IsException(ctor))
+            goto fail;
+        if (JS_DefinePropertyValueStr(ctx, ns, classes[i].class_name, ctor,
+                                      JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0)
+            goto fail;
+    }
+    return JS_DefinePropertyValueStr(ctx, ctx->global_obj, "Signal", ns,
+                                     JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0 ? -1 : 0;
+ fail:
+    JS_FreeValue(ctx, ns);
+    return -1;
+}
 
 /* Set/Map/WeakSet/WeakMap */
 

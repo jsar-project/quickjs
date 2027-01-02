@@ -1439,8 +1439,122 @@ static void host_hooks(void)
     JS_FreeRuntime(rt2);
 }
 
+/* Enter another runtime while a computation is tracking reads. */
+static JSValue signal_other_runtime(JSContext *ctx, JSValueConst this_val,
+                                    int argc, JSValueConst *argv)
+{
+    JSContext *other = JS_GetContextOpaque(ctx);
+    JSValue ret = eval(other, "state.set(state.get() + 1); Signal.flush()");
+
+    assert(JS_IsUndefined(ret));
+    return JS_UNDEFINED;
+}
+
+static JSValue signal_notify(JSContext *ctx, JSValueConst this_val,
+                             int argc, JSValueConst *argv)
+{
+    int *calls = JS_GetContextOpaque(ctx);
+    (*calls)++;
+    return JS_UNDEFINED;
+}
+
+static void signals(void)
+{
+    const char *example =
+        "if (Signal !== globalThis.Signal) throw Error();"
+        "const servings = new Signal.State(2);"
+        "const flour = new Signal.Computed(() => servings.get() * 100);"
+        "servings.set(7);"
+        "if (flour.get() !== 700) throw Error();"
+        "const sub = Signal.watch(flour, () => { throw Error(); });"
+        "servings.set(8);";
+    JSRuntime *rt = JS_NewRuntime(), *rt2 = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt), *other = JS_NewContext(rt2);
+    JSValue ret, global, get, ns, watch, flush, args[2], sub, dispose;
+    int calls = 0;
+
+    ret = eval(ctx, example);
+    assert(JS_IsUndefined(ret));
+    JS_FreeContext(ctx);
+    JS_RunGC(rt); /* pending notifications are not roots */
+
+    ctx = JS_NewContext(rt);
+    ret = JS_Eval(ctx, example, strlen(example), "signals.mjs", JS_EVAL_TYPE_MODULE);
+    assert(JS_PromiseState(ctx, ret) == JS_PROMISE_FULFILLED);
+    JS_FreeValue(ctx, ret);
+
+    ret = eval(other, "const state = new Signal.State(0);"
+                      "let calls = 0;"
+                      "const sub = Signal.watch(state, () => calls++);");
+    assert(JS_IsUndefined(ret));
+    JS_SetContextOpaque(ctx, other);
+    global = JS_GetGlobalObject(ctx);
+    assert(JS_SetPropertyStr(ctx, global, "enter",
+                             JS_NewCFunction(ctx, signal_other_runtime, "enter", 0)) >= 0);
+    JS_FreeValue(ctx, global);
+    ret = eval(ctx, "new Signal.Computed(enter).get()");
+    assert(JS_IsUndefined(ret));
+    ret = eval(other, "calls === 1");
+    assert(JS_ToBool(other, ret) == 1);
+
+    /* Force a failed pull, then retry and invalidate the recovered cache. */
+    /* Resolve the lazy prototype method before imposing the limit. */
+    get = eval(other, "const c = new Signal.Computed(() => state.get());"
+                      "c.get; () => c.get()");
+    assert(JS_IsFunction(other, get));
+    JS_SetMemoryLimit(rt2, 1);
+    ret = JS_Call(other, get, JS_UNDEFINED, 0, NULL);
+    JS_SetMemoryLimit(rt2, SIZE_MAX);
+    assert(JS_IsException(ret));
+    JS_FreeValue(other, JS_GetException(other));
+    ret = JS_Call(other, get, JS_UNDEFINED, 0, NULL);
+    assert(JS_IsNumber(ret) && JS_VALUE_GET_INT(ret) == 1);
+    JS_FreeValue(other, get);
+    ret = eval(other, "state.set(2); c.get() === 2");
+    assert(JS_ToBool(other, ret) == 1);
+
+    /* Use only public API calls to mount and remove a host binding. */
+    JS_SetContextOpaque(other, &calls);
+    global = JS_GetGlobalObject(other);
+    ns = JS_GetPropertyStr(other, global, "Signal");
+    watch = JS_GetPropertyStr(other, ns, "watch");
+    flush = JS_GetPropertyStr(other, ns, "flush");
+    args[0] = eval(other, "c");
+    args[1] = JS_NewCFunction(other, signal_notify, "notify", 0);
+    sub = JS_Call(other, watch, ns, 2, (JSValueConst *)args);
+    assert(JS_IsObject(sub));
+    JS_FreeValue(other, args[0]);
+    JS_FreeValue(other, args[1]);
+    ret = eval(other, "state.set(3); state.set(4)");
+    assert(JS_IsUndefined(ret) && calls == 0);
+    ret = JS_Call(other, flush, ns, 0, NULL);
+    assert(JS_IsUndefined(ret) && calls == 1);
+    ret = eval(other, "c.get(); state.set(5)");
+    assert(JS_IsUndefined(ret));
+    dispose = JS_GetPropertyStr(other, sub, "dispose");
+    ret = JS_Call(other, dispose, sub, 0, NULL);
+    assert(JS_IsUndefined(ret));
+    ret = JS_Call(other, flush, ns, 0, NULL);
+    assert(JS_IsUndefined(ret) && calls == 1);
+    JS_FreeValue(other, dispose);
+    JS_FreeValue(other, sub);
+    JS_FreeValue(other, watch);
+    JS_FreeValue(other, flush);
+    JS_FreeValue(other, ns);
+    JS_FreeValue(other, global);
+    ret = eval(other, "state.set(6)");
+    assert(JS_IsUndefined(ret));
+
+    /* Both queues are nonempty. Teardown must not invoke callbacks. */
+    JS_FreeContext(other);
+    JS_FreeRuntime(rt2);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 int main(void)
 {
+    signals();
     host_hooks();
     cfunctions();
     sync_call();
