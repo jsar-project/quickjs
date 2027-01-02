@@ -14,9 +14,10 @@ documentation.
 
 ## Signals
 
-Standard contexts include `Signal.State` and `Signal.Computed` in scripts and
-modules. See [Native signals](SIGNALS.md) for observation, disposal, a C
-embedding example and benchmark results.
+Standard contexts expose `Signal.State`, `Signal.Computed` and
+`Signal.subtle.Watcher` in scripts and modules. This experimental API
+tracks the TC39 Stage 1 draft. See [Native signals](SIGNALS.md) for
+compatibility notes, host scheduling, cleanup and benchmark results.
 
 ## Runtime host hooks
 

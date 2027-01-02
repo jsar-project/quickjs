@@ -75,7 +75,7 @@ static double run(const char *script, const char *name, int n, int native)
     JSContext *ctx = rt ? JS_NewContext(rt) : NULL;
     JSMemoryUsage before, after;
     JSValue global = JS_UNDEFINED, setup = JS_UNDEFINED, fn = JS_UNDEFINED;
-    JSValue args[2] = { JS_UNDEFINED, JS_UNDEFINED }, ret;
+    JSValue arg = JS_UNDEFINED, ret;
     double samples[5], checksum = 0, value;
     int64_t setup_calls;
     int i, failed = 0;
@@ -86,38 +86,44 @@ static double run(const char *script, const char *name, int n, int native)
         exit(1);
     }
     JS_SetMaxStackSize(rt, 4 << 20);
-    ret = JS_Eval(ctx, script, strlen(script), "bench_signal.js", JS_EVAL_TYPE_GLOBAL);
+    ret = JS_Eval(ctx, script, strlen(script), "bench_signal.js", JS_EVAL_TYPE_MODULE);
     if (JS_IsException(ret))
         goto fail;
+    if (JS_PromiseState(ctx, ret) != JS_PROMISE_FULFILLED) {
+        JS_Throw(ctx, JS_PromiseResult(ctx, ret));
+        JS_FreeValue(ctx, ret);
+        goto fail;
+    }
     JS_FreeValue(ctx, ret);
     global = JS_GetGlobalObject(ctx);
     setup = JS_GetPropertyStr(ctx, global, "setup");
     if (JS_IsException(setup))
         goto fail;
-    args[0] = JS_NewBool(ctx, native);
-    args[1] = JS_NewString(ctx, name);
-    if (JS_IsException(args[1]))
+    arg = JS_NewString(ctx, name);
+    if (JS_IsException(arg))
         goto fail;
     JS_RunGC(rt);
     JS_ComputeMemoryUsage(rt, &before);
     allocations = 0;
-    fn = JS_Call(ctx, setup, JS_UNDEFINED, 2, args);
+    fn = JS_Call(ctx, setup, JS_UNDEFINED, 1, (JSValueConst *)&arg);
     if (JS_IsException(fn))
         goto fail;
+    JS_FreeValue(ctx, arg);
+    arg = JS_UNDEFINED;
     setup_calls = allocations;
     JS_RunGC(rt);
     JS_ComputeMemoryUsage(rt, &after);
 
-    args[0] = JS_NewInt32(ctx, 100);
-    ret = JS_Call(ctx, fn, JS_UNDEFINED, 1, args);
+    arg = JS_NewInt32(ctx, 100);
+    ret = JS_Call(ctx, fn, JS_UNDEFINED, 1, (JSValueConst *)&arg);
     if (JS_IsException(ret))
         goto fail;
     JS_FreeValue(ctx, ret);
-    args[0] = JS_NewInt32(ctx, n);
+    arg = JS_NewInt32(ctx, n);
     allocations = 0;
     for (i = 0; i < 5; i++) {
         clock_t start = clock();
-        ret = JS_Call(ctx, fn, JS_UNDEFINED, 1, args);
+        ret = JS_Call(ctx, fn, JS_UNDEFINED, 1, (JSValueConst *)&arg);
         samples[i] = (double)(clock() - start) * 1e9 / CLOCKS_PER_SEC / n;
         if (JS_IsException(ret) || JS_ToFloat64(ctx, &value, ret)) {
             JS_FreeValue(ctx, ret);
@@ -138,7 +144,7 @@ static double run(const char *script, const char *name, int n, int native)
     failed = 1;
     report_exception(ctx);
  done:
-    JS_FreeValue(ctx, args[1]);
+    JS_FreeValue(ctx, arg);
     JS_FreeValue(ctx, fn);
     JS_FreeValue(ctx, setup);
     JS_FreeValue(ctx, global);
@@ -149,27 +155,46 @@ static double run(const char *script, const char *name, int n, int native)
     return checksum;
 }
 
-int main(void)
+static size_t load(const char *path, char *buf, size_t size)
+{
+    FILE *f = fopen(path, "rb");
+    size_t len;
+    if (!f) {
+        perror(path);
+        exit(1);
+    }
+    if (size < 3)
+        exit(1);
+    len = fread(buf, 1, size - 2, f);
+    if (!feof(f)) {
+        fprintf(stderr, "cannot read %s into benchmark buffer\n", path);
+        exit(1);
+    }
+    fclose(f);
+    buf[len++] = '\n';
+    buf[len] = 0;
+    return len;
+}
+
+int main(int argc, char **argv)
 {
     static const struct { const char *name; int n; } cases[] = {
         { "read", 1000000 }, { "write", 1000000 }, { "fan", 1000 },
         { "chain", 1000 }, { "sparse", 50000 }
     };
     char script[65536];
-    FILE *f = fopen("tests/bench_signal.js", "rb");
-    size_t i, len;
+    size_t i, offset;
 
-    if (!f)
+    if (argc != 2) {
+        fprintf(stderr, "usage: %s path/to/signal-polyfill/dist/index.js\n", argv[0]);
         return 1;
-    len = fread(script, 1, sizeof(script) - 1, f);
-    if (!feof(f))
-        return 1;
-    fclose(f);
-    script[len] = 0;
+    }
+    offset = load(argv[1], script, sizeof(script));
+    load("tests/bench_signal.js", script + offset, sizeof(script) - offset);
     puts("case   impl       ns/op      bytes   obj+prop   objects setupCalls   runCalls");
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         double js = run(script, cases[i].name, cases[i].n, 0);
-        double native = run(script, cases[i].name, cases[i].n, 1);
+        double native = run(script + offset, cases[i].name, cases[i].n, 1);
         if (js != native) {
             fprintf(stderr, "%s checksum mismatch\n", cases[i].name);
             return 1;
