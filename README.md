@@ -12,6 +12,13 @@ This project is a _fork_ of the [original QuickJS project] by Fabrice Bellard an
 Head over to the [project website] for instructions on how to get started and more
 documentation.
 
+## Signals
+
+Standard contexts expose `Signal.State`, `Signal.Computed` and
+`Signal.subtle.Watcher` in scripts and modules. This experimental API
+tracks the TC39 Stage 1 draft. See [Native signals](SIGNALS.md) for
+compatibility notes, host scheduling, cleanup and benchmark results.
+
 ## Runtime host hooks
 
 An embedder can override the wall clock for `Date`, the monotonic clock for

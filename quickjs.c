@@ -200,6 +200,9 @@ enum {
     JS_CLASS_DOM_EXCEPTION,
     JS_CLASS_CALL_SITE,
     JS_CLASS_RAWJSON,
+    JS_CLASS_SIGNAL_STATE,
+    JS_CLASS_SIGNAL_COMPUTED,
+    JS_CLASS_SIGNAL_WATCHER,
 
     JS_CLASS_INIT_COUNT, /* last entry for predefined classes */
 };
@@ -319,6 +322,9 @@ struct JSRuntime {
 
     JSInterruptHandler *interrupt_handler;
     void *interrupt_opaque;
+
+    struct JSSignal *current_signal;
+    bool signal_frozen;
 
     JSHostHooks host_hooks;
     void *host_hooks_opaque;
@@ -539,6 +545,7 @@ struct JSContext {
     /* when the counter reaches zero, JSRutime.interrupt_handler is called */
     int interrupt_counter;
 
+    JSAtom signal_hooks[2];
     struct list_head loaded_modules; /* list of JSModuleDef.link */
 
     /* if NULL, RegExp compilation is not supported */
@@ -2547,6 +2554,8 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     return ctx;
 }
 
+static int js_add_signal(JSContext *ctx);
+
 JSContext *JS_NewContext(JSRuntime *rt)
 {
     JSContext *ctx;
@@ -2565,7 +2574,8 @@ JSContext *JS_NewContext(JSRuntime *rt)
         JS_AddIntrinsicPromise(ctx) ||
         JS_AddIntrinsicWeakRef(ctx) ||
         JS_AddIntrinsicAToB(ctx) ||
-        JS_AddPerformance(ctx)) {
+        JS_AddPerformance(ctx) ||
+        js_add_signal(ctx)) {
         JS_FreeContext(ctx);
         return NULL;
     }
@@ -2728,6 +2738,8 @@ void JS_FreeContext(JSContext *ctx)
     }
 #endif
 
+    JS_FreeAtom(ctx, ctx->signal_hooks[0]);
+    JS_FreeAtom(ctx, ctx->signal_hooks[1]);
     js_free_modules(ctx, JS_FREE_MODULE_ALL);
 
     JS_FreeValue(ctx, ctx->global_obj);
@@ -51235,6 +51247,789 @@ static const JSCFunctionListEntry js_symbol_funcs[] = {
     JS_PROP_SYMBOL_DEF("unscopables", JS_ATOM_Symbol_unscopables, 0),
     JS_PROP_SYMBOL_DEF("asyncIterator", JS_ATOM_Symbol_asyncIterator, 0),
 };
+
+/* Signals. Consumers own an ordered set of sources. The reverse links
+   are weak except on paths to a Watcher. Both directions participate in
+   cycle collection when live. No callback runs from a finalizer. */
+typedef struct JSSignal JSSignal;
+
+typedef struct JSSignalEdge {
+    JSSignal *source, *consumer;
+    JSValue obj; /* owned source, valid even if source was finalized first */
+    struct list_head link; /* in source->users */
+    struct JSSignalEdge *next;
+    bool seen;
+} JSSignalEdge;
+
+enum { SIGNAL_CLEAN, SIGNAL_CHECKED, SIGNAL_DIRTY };
+
+struct JSSignal {
+    JSValue obj; /* borrowed wrapper */
+    JSValue value, callback, equals, hooks[2];
+    struct list_head users;
+    JSSignalEdge *sources, **cursor;
+    /* Scratch for non-recursive graph walks. No graph mutation is
+       allowed while notifying or running lifecycle hooks. */
+    JSSignal *next, *work;
+    struct list_head *pos;
+    int status;
+    bool live, visited, reachable, transition;
+    bool watcher, armed, busy, initialized, failed, incomplete;
+};
+
+static JSSignal *js_signal_node(JSValueConst obj)
+{
+    JSClassID id = JS_GetClassID(obj);
+    if (id != JS_CLASS_SIGNAL_STATE && id != JS_CLASS_SIGNAL_COMPUTED)
+        return NULL;
+    return JS_VALUE_GET_OBJ(obj)->u.opaque;
+}
+
+static void js_signal_free_edge(JSRuntime *rt, JSSignalEdge *e)
+{
+    if (e->consumer->live)
+        JS_FreeValueRT(rt, e->consumer->obj);
+    JS_FreeValueRT(rt, e->obj);
+    js_free_rt(rt, e);
+}
+
+static void js_signal_finalizer(JSRuntime *rt, JSValueConst val)
+{
+    JSSignal *s = JS_VALUE_GET_OBJ(val)->u.opaque;
+    JSSignalEdge *e;
+
+    if (!s)
+        return;
+    /* If this source dies before its consumers, leave their links in
+       a headless ring so each can still unlink itself independently. */
+    list_del(&s->users);
+    while ((e = s->sources) != NULL) {
+        s->sources = e->next;
+        list_del(&e->link);
+        js_signal_free_edge(rt, e);
+    }
+    JS_FreeValueRT(rt, s->callback);
+    JS_FreeValueRT(rt, s->value);
+    JS_FreeValueRT(rt, s->equals);
+    JS_FreeValueRT(rt, s->hooks[0]);
+    JS_FreeValueRT(rt, s->hooks[1]);
+    js_free_rt(rt, s);
+}
+
+static void js_signal_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark_func)
+{
+    JSSignal *s = JS_VALUE_GET_OBJ(val)->u.opaque;
+    JSSignalEdge *e;
+    struct list_head *el;
+
+    if (!s)
+        return;
+    JS_MarkValue(rt, s->callback, mark_func);
+    JS_MarkValue(rt, s->value, mark_func);
+    JS_MarkValue(rt, s->equals, mark_func);
+    JS_MarkValue(rt, s->hooks[0], mark_func);
+    JS_MarkValue(rt, s->hooks[1], mark_func);
+    for (e = s->sources; e; e = e->next)
+        JS_MarkValue(rt, e->obj, mark_func);
+    list_for_each(el, &s->users) {
+        JSSignal *user = list_entry(el, JSSignalEdge, link)->consumer;
+        if (user->live)
+            JS_MarkValue(rt, user->obj, mark_func);
+    }
+}
+
+static JSValue js_signal_constructor(JSContext *ctx, JSValueConst new_target,
+                                     int argc, JSValueConst *argv, int class_id)
+{
+    JSValue obj, option;
+    JSSignal *s;
+    int i;
+
+    if (class_id != JS_CLASS_SIGNAL_STATE && !JS_IsFunction(ctx, argv[0]))
+        return JS_ThrowTypeError(ctx, "expected a callback");
+    obj = js_create_from_ctor(ctx, new_target, class_id);
+    if (JS_IsException(obj))
+        return obj;
+    s = js_mallocz(ctx, sizeof(*s));
+    if (!s)
+        goto fail;
+    init_list_head(&s->users);
+    s->obj = obj;
+    s->value = s->callback = s->equals = JS_UNDEFINED;
+    s->hooks[0] = s->hooks[1] = JS_UNDEFINED;
+    JS_SetOpaqueInternal(obj, s);
+    if (class_id == JS_CLASS_SIGNAL_STATE) {
+        s->value = js_dup(argv[0]);
+        s->initialized = true;
+    } else {
+        s->callback = js_dup(argv[0]);
+        if (class_id == JS_CLASS_SIGNAL_WATCHER) {
+            s->watcher = s->live = true;
+            return obj;
+        }
+        s->status = SIGNAL_DIRTY;
+    }
+    if (argc > 1 && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1])) {
+        for (i = 0; i < 3; i++) {
+            option = i ? JS_GetProperty(ctx, argv[1], ctx->signal_hooks[i - 1])
+                       : JS_GetPropertyStr(ctx, argv[1], "equals");
+            if (JS_IsException(option))
+                goto fail;
+            if (!JS_IsUndefined(option) && !JS_IsFunction(ctx, option)) {
+                JS_FreeValue(ctx, option);
+                JS_ThrowTypeError(ctx, "expected a signal option callback");
+                goto fail;
+            }
+            if (i)
+                s->hooks[i - 1] = option;
+            else
+                s->equals = option;
+        }
+    }
+    return obj;
+ fail:
+    JS_FreeValue(ctx, obj);
+    return JS_EXCEPTION;
+}
+
+/* Invoke all callbacks even if one throws. Keep the common case,
+   including a single exception, free of temporary JS arrays. */
+typedef struct JSSignalErrors {
+    JSValue error;
+    int count;
+} JSSignalErrors;
+
+static void js_signal_notify(JSContext *ctx, JSSignal *s, JSValueConst cb,
+                             JSSignalErrors *errors)
+{
+    JSValue ret, error, list;
+
+    if (JS_IsUndefined(cb))
+        return;
+    ctx->rt->signal_frozen = true;
+    ret = JS_Call(ctx, cb, s->obj, 0, NULL);
+    ctx->rt->signal_frozen = false;
+    if (!JS_IsException(ret)) {
+        JS_FreeValue(ctx, ret);
+        return;
+    }
+    error = JS_GetException(ctx);
+    if (errors->count == 0) {
+        errors->error = error;
+    } else if (errors->count < 0) {
+        JS_FreeValue(ctx, error);
+        return;
+    } else {
+        if (errors->count == 1) {
+            list = JS_NewArray(ctx);
+            if (JS_IsException(list) ||
+                JS_DefinePropertyValueUint32(ctx, list, 0, js_dup(errors->error),
+                                             JS_PROP_C_W_E) < 0) {
+                JS_FreeValue(ctx, list);
+                JS_FreeValue(ctx, error);
+                goto fail;
+            }
+            set_value(ctx, &errors->error, list);
+        }
+        if (JS_DefinePropertyValueUint32(ctx, errors->error, errors->count,
+                                         error, JS_PROP_C_W_E) < 0)
+            goto fail;
+    }
+    errors->count++;
+    return;
+ fail:
+    set_value(ctx, &errors->error, JS_GetException(ctx));
+    errors->count = -1;
+}
+
+static int js_signal_finish(JSContext *ctx, JSSignalErrors *errors)
+{
+    JSValue error;
+    if (!errors->count)
+        return 0;
+    error = errors->error;
+    if (errors->count > 1) {
+        error = js_aggregate_error_constructor(ctx, errors->error);
+        JS_FreeValue(ctx, errors->error);
+        if (JS_IsException(error))
+            return -1;
+    }
+    JS_Throw(ctx, error);
+    return -1;
+}
+
+/* A caught cyclic read can leave a cycle in the graph. Counting live
+   sinks alone would keep it alive after the last Watcher leaves. On a
+   topology change, find the affected upstream region, then mark from
+   live sinks outside the region. The caller pins root and hence all
+   sources until the walk and frozen hooks have finished. */
+static void js_signal_relink(JSContext *ctx, JSSignal *root, JSSignalErrors *errors)
+{
+    JSSignal *s, *user, *region = NULL, *stack = root;
+    struct list_head *el;
+    JSSignalEdge *e;
+
+    root->work = NULL;
+    root->visited = true;
+    while (stack) {
+        s = stack;
+        stack = s->work;
+        s->next = region;
+        region = s;
+        s->reachable = false;
+        for (e = s->sources; e; e = e->next) {
+            if (!e->source->visited) {
+                e->source->visited = true;
+                e->source->work = stack;
+                stack = e->source;
+            }
+        }
+    }
+    for (s = region; s; s = s->next) {
+        list_for_each(el, &s->users) {
+            user = list_entry(el, JSSignalEdge, link)->consumer;
+            if (!user->visited && user->live) {
+                s->reachable = true;
+                s->work = stack;
+                stack = s;
+                break;
+            }
+        }
+    }
+    while (stack) {
+        s = stack;
+        stack = s->work;
+        for (e = s->sources; e; e = e->next) {
+            if (!e->source->reachable) {
+                e->source->reachable = true;
+                e->source->work = stack;
+                stack = e->source;
+            }
+        }
+    }
+    for (s = region; s; s = s->next) {
+        s->visited = false;
+        s->transition = s->live != s->reachable;
+        if (s->transition) {
+            s->live = s->reachable;
+            for (e = s->sources; e; e = e->next) {
+                if (s->live)
+                    js_dup(s->obj);
+                else
+                    JS_FreeValue(ctx, s->obj);
+            }
+        }
+    }
+    for (s = region; s; s = s->next) {
+        if (s->transition)
+            js_signal_notify(ctx, s, s->hooks[!s->live], errors);
+    }
+}
+
+static JSSignalEdge **js_signal_find(JSSignal *s, JSSignal *source)
+{
+    JSSignalEdge **p = &s->sources;
+    while (*p && (*p)->source != source)
+        p = &(*p)->next;
+    return p;
+}
+
+/* Reuse existing edges in read order. The suffix after cursor consists
+   of dependencies that have not yet been read during this evaluation. */
+static int js_signal_track(JSContext *ctx, JSSignal *s, JSSignal *source,
+                           JSSignalErrors *errors)
+{
+    JSSignalEdge **p = js_signal_find(s, source);
+    JSSignalEdge *e = *p;
+    bool added = !e;
+
+    if (e) {
+        if (e->seen)
+            return 0;
+        *p = e->next;
+    } else {
+        e = js_malloc(ctx, sizeof(*e));
+        if (!e) {
+            s->incomplete = true;
+            return -1;
+        }
+        e->source = source;
+        e->obj = js_dup(source->obj);
+        e->consumer = s;
+        list_add_tail(&e->link, &source->users);
+        if (s->live)
+            js_dup(s->obj);
+    }
+    e->seen = true;
+    e->next = *s->cursor;
+    *s->cursor = e;
+    s->cursor = &e->next;
+    if (added && s->live && !source->live)
+        js_signal_relink(ctx, source, errors);
+    return 0;
+}
+
+static void js_signal_remove(JSContext *ctx, JSSignalEdge **p,
+                             JSSignalErrors *errors)
+{
+    JSSignalEdge *e = *p;
+    *p = e->next;
+    list_del(&e->link);
+    if (e->consumer->live) {
+        /* Release the reverse reference before recalculating liveness.
+           The consumer itself may be in the affected region. */
+        JS_FreeValue(ctx, e->consumer->obj);
+        js_signal_relink(ctx, e->source, errors);
+    }
+    JS_FreeValue(ctx, e->obj);
+    js_free(ctx, e);
+}
+
+static int js_signal_equal(JSContext *ctx, JSSignal *s, JSValueConst value)
+{
+    JSValue args[2], ret;
+    if (!s->initialized || s->failed)
+        return 0;
+    if (JS_IsUndefined(s->equals))
+        return js_same_value(ctx, s->value, value);
+    args[0] = s->value;
+    args[1] = unsafe_unconst(value);
+    ret = JS_Call(ctx, s->equals, s->obj, 2, vc(args));
+    if (JS_IsException(ret))
+        return -1;
+    return JS_ToBoolFree(ctx, ret);
+}
+
+/* A separate read of an unchanged intermediate result can also
+   settle downstream entries in Watcher.getPending(). */
+static void js_signal_prune(JSSignal *s)
+{
+    JSSignal *stack = s;
+    struct list_head *el;
+    JSSignalEdge *e;
+
+    s->work = NULL;
+    while (stack) {
+        s = stack;
+        stack = s->work;
+        list_for_each(el, &s->users) {
+            JSSignal *user = list_entry(el, JSSignalEdge, link)->consumer;
+            if (user->status != SIGNAL_CHECKED || user->busy)
+                continue;
+            for (e = user->sources; e; e = e->next) {
+                if (e->source->status != SIGNAL_CLEAN)
+                    break;
+            }
+            if (!e) {
+                user->status = SIGNAL_CLEAN;
+                user->work = stack;
+                stack = user;
+            }
+        }
+    }
+}
+
+/* Clean an indirect dependency first. A changed result promotes its
+   immediate checked sinks to dirty. Equal results prune further work. */
+static int js_signal_update(JSContext *ctx, JSSignal *s)
+{
+    JSSignal *parent = ctx->rt->current_signal;
+    JSSignalEdge *e;
+    JSSignalErrors errors = { 0 };
+    struct list_head *el;
+    JSValue value;
+    bool failed;
+    int equal;
+
+    if (s->busy) {
+        JS_ThrowTypeError(ctx, "cyclic signal computation");
+        return -1;
+    }
+    if (s->status == SIGNAL_CLEAN)
+        return 0;
+    if (js_check_stack_overflow(ctx->rt, 0)) {
+        JS_ThrowStackOverflow(ctx);
+        return -1;
+    }
+
+    s->busy = true;
+    if (s->status == SIGNAL_CHECKED) {
+        for (e = s->sources; e; e = e->next) {
+            if (e->source->busy) {
+                s->status = SIGNAL_DIRTY;
+                break;
+            }
+            if (js_signal_update(ctx, e->source)) {
+                s->busy = false;
+                return -1;
+            }
+            if (s->status == SIGNAL_DIRTY)
+                break;
+        }
+        if (s->status == SIGNAL_CHECKED) {
+            s->status = SIGNAL_CLEAN;
+            s->busy = false;
+            js_signal_prune(s);
+            return 0;
+        }
+    }
+
+    for (e = s->sources; e; e = e->next)
+        e->seen = false;
+    s->cursor = &s->sources;
+    s->incomplete = false;
+    ctx->rt->current_signal = s;
+    value = JS_Call(ctx, s->callback, s->obj, 0, NULL);
+    failed = JS_IsException(value);
+    if (failed)
+        value = JS_GetException(ctx);
+    ctx->rt->current_signal = parent;
+    equal = failed ? 0 : js_signal_equal(ctx, s, value);
+    if (equal < 0) {
+        JS_FreeValue(ctx, value);
+        value = JS_GetException(ctx);
+        failed = true;
+        equal = 0;
+    }
+    while (*s->cursor)
+        js_signal_remove(ctx, s->cursor, &errors);
+    if (js_signal_finish(ctx, &errors)) {
+        JS_FreeValue(ctx, value);
+        value = JS_GetException(ctx);
+        failed = true;
+        equal = 0;
+    }
+    s->busy = false;
+    if (s->incomplete || (failed && JS_IsUncatchableError(value))) {
+        if (parent)
+            parent->incomplete = true;
+        if (failed)
+            JS_Throw(ctx, value);
+        else {
+            JS_FreeValue(ctx, value);
+            JS_ThrowOutOfMemory(ctx);
+        }
+        return -1;
+    }
+    s->status = SIGNAL_CLEAN;
+    if (equal) {
+        js_signal_prune(s);
+        JS_FreeValue(ctx, value);
+    } else {
+        s->initialized = true;
+        s->failed = failed;
+        set_value(ctx, &s->value, value);
+        list_for_each(el, &s->users) {
+            JSSignal *user = list_entry(el, JSSignalEdge, link)->consumer;
+            if (user->status == SIGNAL_CHECKED)
+                user->status = SIGNAL_DIRTY;
+        }
+    }
+    return 0;
+}
+
+static JSValue js_signal_get(JSContext *ctx, JSValueConst this_val,
+                             int argc, JSValueConst *argv, int class_id)
+{
+    JSSignal *s = JS_GetOpaque2(ctx, this_val, class_id);
+    JSSignal *parent = ctx->rt->current_signal;
+
+    if (!s)
+        return JS_EXCEPTION;
+    if (ctx->rt->signal_frozen)
+        return JS_ThrowTypeError(ctx, "cannot read during signal notification");
+    /* Keep the back edge even if the callback catches a cyclic read. */
+    if (parent) {
+        JSSignalErrors errors = { 0 };
+        if (js_signal_track(ctx, parent, s, &errors) || js_signal_finish(ctx, &errors))
+            return JS_EXCEPTION;
+    }
+    if (class_id == JS_CLASS_SIGNAL_COMPUTED && js_signal_update(ctx, s))
+        return JS_EXCEPTION;
+    if (s->failed)
+        return JS_Throw(ctx, js_dup(s->value));
+    return js_dup(s->value);
+}
+
+/* Finish coloring the graph before dispatch. The source keeps all live
+   consumers alive throughout the frozen callbacks, even across a GC. */
+static int js_signal_invalidate(JSContext *ctx, JSSignal *root)
+{
+    JSSignal *s = root, *user, *visited = NULL, *pending = NULL, **tail = &pending;
+    JSSignalErrors errors = { 0 };
+
+    s->work = NULL;
+    s->pos = s->users.next;
+    while (s) {
+        if (s->pos == &s->users) {
+            s = s->work;
+            continue;
+        }
+        user = list_entry(s->pos, JSSignalEdge, link)->consumer;
+        s->pos = s->pos->next;
+        if (user->watcher) {
+            if (user->armed) {
+                user->armed = false;
+                *tail = user;
+                tail = &user->next;
+            }
+        } else {
+            if (s == root)
+                user->status = SIGNAL_DIRTY;
+            else if (user->status == SIGNAL_CLEAN)
+                user->status = SIGNAL_CHECKED;
+            /* A Watcher may have rearmed without pulling. Visit each
+               reachable computed once per write, even if already dirty. */
+            if (!user->visited && !user->busy) {
+                user->visited = true;
+                user->next = visited;
+                visited = user;
+                user->work = s;
+                user->pos = user->users.next;
+                s = user;
+            }
+        }
+    }
+    for (s = visited; s; s = s->next)
+        s->visited = false;
+    *tail = NULL;
+    for (s = pending; s; s = s->next)
+        js_signal_notify(ctx, s, s->callback, &errors);
+    return js_signal_finish(ctx, &errors);
+}
+
+static JSValue js_signal_set(JSContext *ctx, JSValueConst this_val,
+                             int argc, JSValueConst *argv)
+{
+    JSSignal *s = JS_GetOpaque2(ctx, this_val, JS_CLASS_SIGNAL_STATE);
+    int equal;
+
+    if (!s)
+        return JS_EXCEPTION;
+    if (ctx->rt->signal_frozen || s->busy)
+        return JS_ThrowTypeError(ctx, "cannot write during notification or comparison");
+    s->busy = true;
+    equal = js_signal_equal(ctx, s, argv[0]);
+    s->busy = false;
+    if (equal > 0)
+        return JS_UNDEFINED;
+    if (equal < 0 && JS_IsUncatchableError(ctx->rt->current_exception))
+        return JS_EXCEPTION;
+    s->failed = equal < 0;
+    set_value(ctx, &s->value, s->failed ? JS_GetException(ctx) : js_dup(argv[0]));
+    if (js_signal_invalidate(ctx, s))
+        return JS_EXCEPTION;
+    return JS_UNDEFINED;
+}
+
+static JSValue js_signal_watch(JSContext *ctx, JSValueConst this_val,
+                               int argc, JSValueConst *argv, int remove)
+{
+    JSSignal *s = JS_GetOpaque2(ctx, this_val, JS_CLASS_SIGNAL_WATCHER);
+    JSSignalErrors errors = { 0 };
+    JSSignalEdge **p;
+    JSSignal *source;
+    int i;
+
+    if (!s)
+        return JS_EXCEPTION;
+    if (ctx->rt->signal_frozen)
+        return JS_ThrowTypeError(ctx, "cannot change watches during notification");
+    for (i = 0; i < argc; i++) {
+        source = js_signal_node(argv[i]);
+        if (!source || (remove && !*js_signal_find(s, source)))
+            return JS_ThrowTypeError(ctx, "invalid signal for watcher");
+    }
+    if (!remove && !argc) {
+        s->armed = s->sources != NULL;
+        return JS_UNDEFINED;
+    }
+    if (!remove) {
+        s->cursor = &s->sources;
+        while (*s->cursor)
+            s->cursor = &(*s->cursor)->next;
+        s->armed = true;
+    }
+    for (i = 0; i < argc; i++) {
+        source = js_signal_node(argv[i]);
+        if (remove) {
+            p = js_signal_find(s, source);
+            if (*p)
+                js_signal_remove(ctx, p, &errors);
+        } else if (js_signal_track(ctx, s, source, &errors)) {
+            if (errors.count)
+                JS_FreeValue(ctx, errors.error);
+            return JS_EXCEPTION;
+        }
+    }
+    if (!s->sources)
+        s->armed = false;
+    if (js_signal_finish(ctx, &errors))
+        return JS_EXCEPTION;
+    return JS_UNDEFINED;
+}
+
+enum {
+    SIGNAL_SOURCES, SIGNAL_HAS_SOURCES,
+    SIGNAL_SINKS, SIGNAL_HAS_SINKS,
+    SIGNAL_PENDING,
+};
+
+static JSValue js_signal_inspect(JSContext *ctx, JSValueConst this_val,
+                                 int argc, JSValueConst *argv, int magic)
+{
+    JSValueConst obj = magic == SIGNAL_PENDING ? this_val : argv[0];
+    JSSignal *s = js_signal_node(obj);
+    JSSignalEdge *e;
+    struct list_head *el;
+    JSValue array;
+    uint32_t i = 0;
+
+    if (magic == SIGNAL_PENDING)
+        s = JS_GetOpaque(obj, JS_CLASS_SIGNAL_WATCHER);
+    else if (magic == SIGNAL_SOURCES || magic == SIGNAL_HAS_SOURCES) {
+        s = JS_GetOpaque(obj, JS_CLASS_SIGNAL_COMPUTED);
+        if (!s)
+            s = JS_GetOpaque(obj, JS_CLASS_SIGNAL_WATCHER);
+    }
+    if (!s)
+        return JS_ThrowTypeError(ctx, "invalid signal for introspection");
+    if (magic == SIGNAL_HAS_SOURCES)
+        return js_bool(s->sources != NULL);
+    if (magic == SIGNAL_HAS_SINKS)
+        return js_bool(s->live);
+    array = JS_NewArray(ctx);
+    if (JS_IsException(array))
+        return array;
+    if (magic == SIGNAL_SINKS) {
+        list_for_each(el, &s->users) {
+            JSSignal *user = list_entry(el, JSSignalEdge, link)->consumer;
+            if (user->live &&
+                JS_DefinePropertyValueUint32(ctx, array, i++, js_dup(user->obj),
+                                             JS_PROP_C_W_E) < 0)
+                goto fail;
+        }
+    } else {
+        for (e = s->sources; e; e = e->next) {
+            if (magic == SIGNAL_PENDING && e->source->status == SIGNAL_CLEAN)
+                continue;
+            if (JS_DefinePropertyValueUint32(ctx, array, i++, js_dup(e->obj),
+                                             JS_PROP_C_W_E) < 0)
+                goto fail;
+        }
+    }
+    return array;
+ fail:
+    JS_FreeValue(ctx, array);
+    return JS_EXCEPTION;
+}
+
+static JSValue js_signal_untrack(JSContext *ctx, JSValueConst this_val,
+                                 int argc, JSValueConst *argv)
+{
+    JSSignal *saved = ctx->rt->current_signal;
+    JSValue result;
+    ctx->rt->current_signal = NULL;
+    result = JS_Call(ctx, argv[0], JS_UNDEFINED, 0, NULL);
+    ctx->rt->current_signal = saved;
+    return result;
+}
+
+static JSValue js_signal_current(JSContext *ctx, JSValueConst this_val,
+                                 int argc, JSValueConst *argv)
+{
+    JSSignal *s = ctx->rt->current_signal;
+    return s ? js_dup(s->obj) : JS_NULL;
+}
+
+static const JSCFunctionListEntry js_signal_state_funcs[] = {
+    JS_CFUNC_MAGIC_DEF("get", 0, js_signal_get, JS_CLASS_SIGNAL_STATE),
+    JS_CFUNC_DEF("set", 1, js_signal_set),
+};
+
+static const JSCFunctionListEntry js_signal_computed_funcs[] = {
+    JS_CFUNC_MAGIC_DEF("get", 0, js_signal_get, JS_CLASS_SIGNAL_COMPUTED),
+};
+
+static const JSCFunctionListEntry js_signal_watcher_funcs[] = {
+    JS_CFUNC_MAGIC_DEF("watch", 0, js_signal_watch, 0),
+    JS_CFUNC_MAGIC_DEF("unwatch", 0, js_signal_watch, 1),
+    JS_CFUNC_MAGIC_DEF("getPending", 0, js_signal_inspect, SIGNAL_PENDING),
+};
+
+static const JSCFunctionListEntry js_signal_subtle_funcs[] = {
+    JS_CFUNC_DEF("untrack", 1, js_signal_untrack),
+    JS_CFUNC_DEF("currentComputed", 0, js_signal_current),
+    JS_CFUNC_MAGIC_DEF("introspectSources", 1, js_signal_inspect, SIGNAL_SOURCES),
+    JS_CFUNC_MAGIC_DEF("introspectSinks", 1, js_signal_inspect, SIGNAL_SINKS),
+    JS_CFUNC_MAGIC_DEF("hasSources", 1, js_signal_inspect, SIGNAL_HAS_SOURCES),
+    JS_CFUNC_MAGIC_DEF("hasSinks", 1, js_signal_inspect, SIGNAL_HAS_SINKS),
+};
+
+static int js_add_signal(JSContext *ctx)
+{
+    static const struct {
+        const char *name;
+        const JSCFunctionListEntry *fields;
+        int count;
+    } classes[] = {
+        { "State", js_signal_state_funcs, countof(js_signal_state_funcs) },
+        { "Computed", js_signal_computed_funcs, countof(js_signal_computed_funcs) },
+        { "Watcher", js_signal_watcher_funcs, countof(js_signal_watcher_funcs) },
+    };
+    const int flags = JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE;
+    JSCFunctionType ft = { .constructor_magic = js_signal_constructor };
+    JSValue ns, subtle = JS_UNDEFINED, ctor, sym;
+    int i, id;
+
+    ns = JS_NewObject(ctx);
+    if (JS_IsException(ns))
+        return -1;
+    subtle = JS_NewObject(ctx);
+    if (JS_IsException(subtle) ||
+        JS_SetPropertyFunctionList(ctx, subtle, js_signal_subtle_funcs,
+                                   countof(js_signal_subtle_funcs)))
+        goto fail;
+    for (i = 0; i < countof(classes); i++) {
+        JSClassDef def = { classes[i].name, js_signal_finalizer, js_signal_mark };
+        id = JS_CLASS_SIGNAL_STATE + i;
+        if (!JS_IsRegisteredClass(ctx->rt, id) && JS_NewClass(ctx->rt, id, &def))
+            goto fail;
+        ctor = JS_NewCConstructor(ctx, id, def.class_name, ft.generic, 1,
+                                  JS_CFUNC_constructor_magic, id, JS_UNDEFINED,
+                                  NULL, 0, classes[i].fields, classes[i].count,
+                                  JS_NEW_CTOR_NO_GLOBAL);
+        if (JS_IsException(ctor))
+            goto fail;
+        if (JS_DefinePropertyValueStr(ctx, id == JS_CLASS_SIGNAL_WATCHER ? subtle : ns,
+                                      def.class_name, ctor, flags) < 0)
+            goto fail;
+    }
+    for (i = 0; i < 2; i++) {
+        const char *name = i ? "unwatched" : "watched";
+        JSValue str = JS_NewString(ctx, name);
+        if (JS_IsException(str))
+            goto fail;
+        sym = JS_NewSymbolInternal(ctx, JS_VALUE_GET_STRING(str), JS_ATOM_TYPE_SYMBOL);
+        if (JS_IsException(sym))
+            goto fail;
+        ctx->signal_hooks[i] = JS_ValueToAtom(ctx, sym);
+        if (!ctx->signal_hooks[i]) {
+            JS_FreeValue(ctx, sym);
+            goto fail;
+        }
+        if (JS_DefinePropertyValueStr(ctx, subtle, name, sym, 0) < 0)
+            goto fail;
+    }
+    if (JS_DefinePropertyValueStr(ctx, ns, "subtle", js_dup(subtle), flags) < 0)
+        goto fail;
+    JS_FreeValue(ctx, subtle);
+    return JS_DefinePropertyValueStr(ctx, ctx->global_obj, "Signal", ns, flags) < 0 ? -1 : 0;
+ fail:
+    JS_FreeValue(ctx, subtle);
+    JS_FreeValue(ctx, ns);
+    return -1;
+}
 
 /* Set/Map/WeakSet/WeakMap */
 

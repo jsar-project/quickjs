@@ -1439,8 +1439,173 @@ static void host_hooks(void)
     JS_FreeRuntime(rt2);
 }
 
+/* Enter another runtime while a computation is tracking reads. */
+static JSValue signal_other_runtime(JSContext *ctx, JSValueConst this_val,
+                                    int argc, JSValueConst *argv)
+{
+    JSContext *other = JS_GetContextOpaque(ctx);
+    JSValue ret = eval(other, "state.set(state.get() + 1)");
+
+    assert(JS_IsUndefined(ret));
+    return JS_UNDEFINED;
+}
+
+static JSValue signal_notify(JSContext *ctx, JSValueConst this_val,
+                             int argc, JSValueConst *argv)
+{
+    /* Synchronous notification only schedules work. Do not pull here. */
+    int *calls = JS_GetContextOpaque(ctx);
+    (*calls)++;
+    return JS_UNDEFINED;
+}
+
+static void signal_realms(void)
+{
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *a = JS_NewContext(rt), *b = JS_NewContext(rt);
+    JSValue global, state, ret;
+
+    state = eval(a, "let calls = 0;"
+                    "const s = new Signal.State(0);"
+                    "const w = new Signal.subtle.Watcher(() => calls++);"
+                    "w.watch(s); s");
+    assert(JS_IsObject(state));
+    global = JS_GetGlobalObject(b);
+    assert(JS_SetPropertyStr(b, global, "s", state) >= 0);
+    JS_FreeValue(b, global);
+    ret = eval(b, "let calls = 0, blocked = false;"
+                  "const c = new Signal.Computed(() => s.get() * 2);"
+                  "const w = new Signal.subtle.Watcher(() => {"
+                  "  calls++;"
+                  "  try { s.get(); } catch { blocked = true; }"
+                  "}); w.watch(c); c.get() === 0");
+    assert(JS_IsBool(ret) && JS_ToBool(b, ret) == 1);
+    ret = eval(a, "s.set(1); calls === 1");
+    assert(JS_IsBool(ret) && JS_ToBool(a, ret) == 1);
+    ret = eval(b, "blocked && calls === 1 && c.get() === 2");
+    assert(JS_IsBool(ret) && JS_ToBool(b, ret) == 1);
+    ret = eval(b, "w.unwatch(c)");
+    assert(JS_IsUndefined(ret));
+    JS_FreeContext(b);
+    JS_RunGC(rt);
+    ret = eval(a, "w.watch(); s.set(2); calls === 2 && "
+                  "Signal.subtle.introspectSinks(s).length === 1");
+    assert(JS_IsBool(ret) && JS_ToBool(a, ret) == 1);
+    JS_FreeContext(a);
+    JS_FreeRuntime(rt);
+}
+
+static void signals(void)
+{
+    const char *example =
+        "if (Signal !== globalThis.Signal) throw Error();"
+        "const servings = new Signal.State(2);"
+        "const flour = new Signal.Computed(() => servings.get() * 100);"
+        "servings.set(7);"
+        "if (flour.get() !== 700) throw Error();"
+        "let pending = false;"
+        "const w = new Signal.subtle.Watcher(() => { pending = true; });"
+        "w.watch(flour); servings.set(8);"
+        "if (!pending || w.getPending()[0] !== flour) throw Error();";
+    JSRuntime *rt = JS_NewRuntime(), *rt2 = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt), *other = JS_NewContext(rt2);
+    JSValue ret, global, get, ctor, notify, w, watch, unwatch, c, pending;
+    int calls = 0;
+
+    ret = eval(ctx, example);
+    assert(JS_IsUndefined(ret));
+    JS_FreeContext(ctx);
+    JS_RunGC(rt); /* unreachable live graph with pending work */
+
+    ctx = JS_NewContext(rt);
+    ret = JS_Eval(ctx, example, strlen(example), "signals.mjs", JS_EVAL_TYPE_MODULE);
+    assert(JS_PromiseState(ctx, ret) == JS_PROMISE_FULFILLED);
+    JS_FreeValue(ctx, ret);
+
+    ret = eval(other, "const state = new Signal.State(0);"
+                      "let calls = 0;"
+                      "const w = new Signal.subtle.Watcher(() => calls++);"
+                      "w.watch(state)");
+    assert(JS_IsUndefined(ret));
+    JS_SetContextOpaque(ctx, other);
+    global = JS_GetGlobalObject(ctx);
+    assert(JS_SetPropertyStr(ctx, global, "enter",
+                             JS_NewCFunction(ctx, signal_other_runtime, "enter", 0)) >= 0);
+    JS_FreeValue(ctx, global);
+    ret = eval(ctx, "new Signal.Computed(enter).get()");
+    assert(JS_IsUndefined(ret));
+    ret = eval(other, "calls === 1");
+    assert(JS_IsBool(ret) && JS_ToBool(other, ret) == 1);
+
+    /* Resolve the lazy method first. Failure to allocate a tracking edge
+       must not leave an apparently valid cache without dependencies. */
+    get = eval(other, "const c = new Signal.Computed(() => state.get());"
+                      "c.get; () => c.get()");
+    assert(JS_IsFunction(other, get));
+    JS_SetMemoryLimit(rt2, 1);
+    ret = JS_Call(other, get, JS_UNDEFINED, 0, NULL);
+    JS_SetMemoryLimit(rt2, SIZE_MAX);
+    assert(JS_IsException(ret));
+    JS_FreeValue(other, JS_GetException(other));
+    ret = JS_Call(other, get, JS_UNDEFINED, 0, NULL);
+    assert(JS_IsNumber(ret) && JS_VALUE_GET_INT(ret) == 1);
+
+    /* Mount through the public API. Retain the watcher until unmount. */
+    JS_SetContextOpaque(other, &calls);
+    ctor = eval(other, "Signal.subtle.Watcher");
+    notify = JS_NewCFunction(other, signal_notify, "notify", 0);
+    w = JS_CallConstructor(other, ctor, 1, (JSValueConst *)&notify);
+    assert(JS_IsObject(w));
+    JS_FreeValue(other, notify);
+    JS_FreeValue(other, ctor);
+    watch = JS_GetPropertyStr(other, w, "watch");
+    unwatch = JS_GetPropertyStr(other, w, "unwatch");
+    pending = JS_GetPropertyStr(other, w, "getPending");
+    c = eval(other, "c");
+    ret = JS_Call(other, watch, w, 1, (JSValueConst *)&c);
+    assert(JS_IsUndefined(ret));
+    ret = eval(other, "state.set(3); state.set(4)");
+    assert(JS_IsUndefined(ret) && calls == 1);
+
+    /* At a host safe point pull the latest value and rearm. */
+    ret = JS_Call(other, pending, w, 0, NULL);
+    assert(JS_IsArray(ret));
+    global = JS_GetPropertyUint32(other, ret, 0);
+    assert(JS_IsStrictEqual(other, global, c));
+    JS_FreeValue(other, global);
+    JS_FreeValue(other, ret);
+    ret = JS_Call(other, get, JS_UNDEFINED, 0, NULL);
+    assert(JS_IsNumber(ret) && JS_VALUE_GET_INT(ret) == 4);
+    ret = JS_Call(other, watch, w, 0, NULL);
+    assert(JS_IsUndefined(ret));
+    ret = eval(other, "state.set(5)");
+    assert(JS_IsUndefined(ret) && calls == 2);
+    ret = JS_Call(other, unwatch, w, 1, (JSValueConst *)&c);
+    assert(JS_IsUndefined(ret));
+    ret = JS_Call(other, pending, w, 0, NULL);
+    assert(JS_IsArray(ret));
+    global = JS_GetPropertyUint32(other, ret, 0);
+    assert(JS_IsUndefined(global));
+    JS_FreeValue(other, ret);
+    JS_FreeValue(other, pending);
+    JS_FreeValue(other, c);
+    JS_FreeValue(other, watch);
+    JS_FreeValue(other, unwatch);
+    JS_FreeValue(other, w);
+    JS_FreeValue(other, get);
+    ret = eval(other, "state.set(6)");
+    assert(JS_IsUndefined(ret) && calls == 2);
+
+    JS_FreeContext(other);
+    JS_FreeRuntime(rt2);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 int main(void)
 {
+    signals();
+    signal_realms();
     host_hooks();
     cfunctions();
     sync_call();
