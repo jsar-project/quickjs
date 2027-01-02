@@ -53,7 +53,12 @@ assert(new Counter(5).get(), 5);
     flag.set(false);
     b.set(8);
     assert(reads, 1);
+    // A direct pull before delivery must not cancel the queued diamond.
+    // It also bounds callback nesting on instrumented debug builds.
+    assert(select.get(), 8);
+    assert(pulls, 0);
     flush();
+    assert(pulls, 1);
     assert(total.get(), 34);
     a.set(3);
     flush();
@@ -117,6 +122,40 @@ assert(new Counter(5).get(), 5);
 }
 
 {
+    // The failed read is still a dependency, even when the innermost
+    // computation catches the cycle and returns a fallback.
+    const flag = new State(true);
+    const a = new Computed(() => flag.get() ? b.get() : 42);
+    let calls = 0, attempts = 0;
+    const b = new Computed(() => {
+        attempts++;
+        try { return a.get(); } catch { return -1; }
+    });
+    const sub = watch(b, () => calls++);
+    for (let i = 1; i <= 10; i++) {
+        flag.set(true);
+        assert(a.get(), -1);
+        const before = attempts;
+        assert(a.get(), -1);
+        assert(attempts, before + 1);
+        flag.set(false);
+        std.gc();
+        flush();
+        flush();
+        assert(calls, i);
+        assert(b.get(), 42);
+        assert(a.get(), 42);
+    }
+    flag.set(true);
+    assert(a.get(), -1);
+    flag.set(false);
+    sub.dispose();
+    std.gc();
+    flush();
+    assert(calls, 10);
+}
+
+{
     const s = new State(0);
     const seen = [];
     const a = watch(s, () => {
@@ -140,6 +179,31 @@ assert(new Counter(5).get(), 5);
     flush();
     assert(seen.join(), "a,1,2");
     c.dispose();
+}
+
+{
+    // A throwing callback can queue itself again and remove the last
+    // observer from the original batch. The marker must still detach.
+    const s = new State(0);
+    const seen = [];
+    const first = watch(s, () => {
+        seen.push(s.get());
+        if (s.get() === 1) {
+            last.dispose();
+            s.set(2);
+            std.gc();
+            assertThrows(TypeError, flush);
+            throw Error("retry delivery");
+        }
+    });
+    const last = watch(s, () => seen.push("disposed"));
+    s.set(1);
+    assertThrows(Error, flush);
+    assert(seen.join(), "1");
+    flush();
+    assert(seen.join(), "1,2");
+    first.dispose();
+    flush();
 }
 
 {

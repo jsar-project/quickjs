@@ -45,13 +45,19 @@ static size_t usable(const void *ptr)
 #endif
 }
 
-static void check(JSContext *ctx, JSValueConst value)
+static void report_exception(JSContext *ctx)
 {
-    if (JS_IsException(value)) {
-        JSValue error = JS_GetException(ctx);
-        fprintf(stderr, "%s\n", JS_ToCString(ctx, error));
-        exit(1);
+    JSValue error = JS_GetException(ctx);
+    const char *message = JS_ToCString(ctx, error);
+
+    if (message) {
+        fprintf(stderr, "%s\n", message);
+        JS_FreeCString(ctx, message);
+    } else {
+        fputs("Cannot stringify benchmark exception\n", stderr);
+        JS_FreeValue(ctx, JS_GetException(ctx));
     }
+    JS_FreeValue(ctx, error);
 }
 
 static int compare(const void *a, const void *b)
@@ -66,33 +72,46 @@ static double run(const char *script, const char *name, int n, int native)
         count_calloc, count_malloc, count_free, count_realloc, usable
     };
     JSRuntime *rt = JS_NewRuntime2(&mf, NULL);
-    JSContext *ctx = JS_NewContext(rt);
+    JSContext *ctx = rt ? JS_NewContext(rt) : NULL;
     JSMemoryUsage before, after;
-    JSValue global, setup, fn, args[2], ret;
+    JSValue global = JS_UNDEFINED, setup = JS_UNDEFINED, fn = JS_UNDEFINED;
+    JSValue args[2] = { JS_UNDEFINED, JS_UNDEFINED }, ret;
     double samples[5], checksum = 0, value;
     int64_t setup_calls;
-    int i;
+    int i, failed = 0;
 
+    if (!ctx) {
+        if (rt)
+            JS_FreeRuntime(rt);
+        exit(1);
+    }
     JS_SetMaxStackSize(rt, 4 << 20);
     ret = JS_Eval(ctx, script, strlen(script), "bench_signal.js", JS_EVAL_TYPE_GLOBAL);
-    check(ctx, ret);
+    if (JS_IsException(ret))
+        goto fail;
     JS_FreeValue(ctx, ret);
     global = JS_GetGlobalObject(ctx);
     setup = JS_GetPropertyStr(ctx, global, "setup");
+    if (JS_IsException(setup))
+        goto fail;
     args[0] = JS_NewBool(ctx, native);
     args[1] = JS_NewString(ctx, name);
+    if (JS_IsException(args[1]))
+        goto fail;
     JS_RunGC(rt);
     JS_ComputeMemoryUsage(rt, &before);
     allocations = 0;
     fn = JS_Call(ctx, setup, JS_UNDEFINED, 2, args);
-    check(ctx, fn);
+    if (JS_IsException(fn))
+        goto fail;
     setup_calls = allocations;
     JS_RunGC(rt);
     JS_ComputeMemoryUsage(rt, &after);
 
     args[0] = JS_NewInt32(ctx, 100);
     ret = JS_Call(ctx, fn, JS_UNDEFINED, 1, args);
-    check(ctx, ret);
+    if (JS_IsException(ret))
+        goto fail;
     JS_FreeValue(ctx, ret);
     args[0] = JS_NewInt32(ctx, n);
     allocations = 0;
@@ -100,9 +119,10 @@ static double run(const char *script, const char *name, int n, int native)
         clock_t start = clock();
         ret = JS_Call(ctx, fn, JS_UNDEFINED, 1, args);
         samples[i] = (double)(clock() - start) * 1e9 / CLOCKS_PER_SEC / n;
-        check(ctx, ret);
-        if (JS_ToFloat64(ctx, &value, ret))
-            exit(1);
+        if (JS_IsException(ret) || JS_ToFloat64(ctx, &value, ret)) {
+            JS_FreeValue(ctx, ret);
+            goto fail;
+        }
         checksum += value;
         JS_FreeValue(ctx, ret);
     }
@@ -113,12 +133,19 @@ static double run(const char *script, const char *name, int n, int native)
            after.malloc_size - before.malloc_size,
            after.obj_size + after.prop_size - before.obj_size - before.prop_size,
            after.obj_count - before.obj_count, setup_calls, allocations);
+    goto done;
+ fail:
+    failed = 1;
+    report_exception(ctx);
+ done:
     JS_FreeValue(ctx, args[1]);
     JS_FreeValue(ctx, fn);
     JS_FreeValue(ctx, setup);
     JS_FreeValue(ctx, global);
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
+    if (failed)
+        exit(1);
     return checksum;
 }
 

@@ -52,8 +52,11 @@ function reference() {
             this.sources = new Set();
         }
         get() {
-            if (this.busy) throw TypeError();
             read(this);
+            if (this.busy) {
+                active.valid = false;
+                throw TypeError();
+            }
             if (this.valid) return this.value;
             for (const s of this.sources) s.users.delete(this.ref);
             this.sources.clear();

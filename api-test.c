@@ -1458,6 +1458,45 @@ static JSValue signal_notify(JSContext *ctx, JSValueConst this_val,
     return JS_UNDEFINED;
 }
 
+static void signal_realms(void)
+{
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *a = JS_NewContext(rt), *b = JS_NewContext(rt);
+    JSValue global, state, flush, ret;
+
+    state = eval(a, "let calls = 0;"
+                    "const s = new Signal.State(0);"
+                    "const sub = Signal.watch(s, () => calls++); s");
+    assert(JS_IsObject(state));
+    flush = eval(a, "Signal.flush");
+    assert(JS_IsFunction(a, flush));
+    global = JS_GetGlobalObject(b);
+    assert(JS_SetPropertyStr(b, global, "s", state) >= 0);
+    assert(JS_SetPropertyStr(b, global, "flushA", flush) >= 0);
+    JS_FreeValue(b, global);
+    ret = eval(b, "let calls = 0, blocked = false;"
+                  "const c = new Signal.Computed(() => s.get() * 2);"
+                  "const sub = Signal.watch(c, () => {"
+                  "  calls++;"
+                  "  try { flushA(); } catch { blocked = true; }"
+                  "}); c.get() === 0");
+    assert(JS_IsBool(ret) && JS_ToBool(b, ret) == 1);
+    ret = eval(a, "s.set(1); calls === 0");
+    assert(JS_IsBool(ret) && JS_ToBool(a, ret) == 1);
+    ret = eval(b, "Signal.flush(); blocked && calls === 1 && c.get() === 2");
+    assert(JS_IsBool(ret) && JS_ToBool(b, ret) == 1);
+    ret = eval(a, "calls === 0");
+    assert(JS_IsBool(ret) && JS_ToBool(a, ret) == 1);
+    ret = eval(b, "flushA(); s.set(2); calls === 1");
+    assert(JS_IsBool(ret) && JS_ToBool(b, ret) == 1);
+    JS_FreeContext(b);
+    JS_RunGC(rt);
+    ret = eval(a, "calls === 1 && (Signal.flush(), calls === 2)");
+    assert(JS_IsBool(ret) && JS_ToBool(a, ret) == 1);
+    JS_FreeContext(a);
+    JS_FreeRuntime(rt);
+}
+
 static void signals(void)
 {
     const char *example =
@@ -1555,6 +1594,7 @@ static void signals(void)
 int main(void)
 {
     signals();
+    signal_realms();
     host_hooks();
     cfunctions();
     sync_call();

@@ -324,7 +324,7 @@ struct JSRuntime {
     void *interrupt_opaque;
 
     struct JSSignal *current_signal;
-    bool flushing_signals;
+    struct list_head signal_batch_end; /* linked only during a flush */
 
     JSHostHooks host_hooks;
     void *host_hooks_opaque;
@@ -51395,10 +51395,15 @@ static JSValue js_signal_get(JSContext *ctx, JSValueConst this_val,
 
     if (!s)
         return JS_EXCEPTION;
-    if (s->evaluating)
-        return JS_ThrowTypeError(ctx, "cyclic signal computation");
     if (parent && js_signal_track(ctx, parent, this_val, s))
         return JS_EXCEPTION;
+    if (s->evaluating) {
+        /* Preserve the back edge so a branch change can break the cycle.
+           Do not cache a fallback if the caller catches this exception. */
+        assert(parent);
+        parent->valid = false;
+        return JS_ThrowTypeError(ctx, "cyclic signal computation");
+    }
     if (class_id == JS_CLASS_SIGNAL_STATE || s->valid)
         return js_dup(s->value);
 
@@ -51508,17 +51513,18 @@ static JSValue js_signal_dispose(JSContext *ctx, JSValueConst this_val,
 static JSValue js_signal_flush(JSContext *ctx, JSValueConst this_val,
                                int argc, JSValueConst *argv)
 {
-    struct list_head end, *queue = &ctx->signal_queue;
+    struct list_head *end = &ctx->rt->signal_batch_end;
+    struct list_head *queue = &ctx->signal_queue;
     JSValue cb, ret = JS_UNDEFINED;
     JSSignal *s;
 
-    if (ctx->rt->current_signal || ctx->rt->flushing_signals)
+    /* The runtime is zero-initialized and list_del clears both links. */
+    if (ctx->rt->current_signal || end->next)
         return JS_ThrowTypeError(ctx, "cannot reenter signal delivery");
-    ctx->rt->flushing_signals = true;
     /* A callback can dispose any entry (even itself), throw, run GC or
        enqueue more work. Leave new entries for the next flush. */
-    list_add_tail(&end, queue);
-    while (queue->next != &end) {
+    list_add_tail(end, queue);
+    while (queue->next != end) {
         s = list_entry(queue->next, JSSignal, u.pending);
         list_del(&s->u.pending);
         init_list_head(&s->u.pending);
@@ -51529,8 +51535,7 @@ static JSValue js_signal_flush(JSContext *ctx, JSValueConst this_val,
             break;
         JS_FreeValue(ctx, ret);
     }
-    list_del(&end);
-    ctx->rt->flushing_signals = false;
+    list_del(end);
     return JS_IsException(ret) ? JS_EXCEPTION : JS_UNDEFINED;
 }
 

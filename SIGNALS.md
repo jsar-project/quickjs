@@ -26,7 +26,9 @@ binding.dispose();
   Cyclic reads, writes during evaluation and recursive delivery throw
   TypeError. A failed computation retries on the next read. Reads before a
   throw still allow invalidation, and catching a failed child read leaves
-  the parent uncached.
+  the parent uncached. This includes a caught cyclic read. The back edge
+  remains live until reevaluation, so switching branches can notify both
+  participants and break the cycle.
 - `watch(source, callback)` accepts either class. Keep the returned handle
   alive. Watching performs no read or initial delivery. Read a computed
   once when mounting to discover dependencies. An invalidation means the
@@ -57,7 +59,10 @@ An external class can implement the graph, SameValue, marking and disposal
 using public APIs. Installing it automatically in standard contexts requires
 an initialization hook. This implementation reserves three class IDs,
 installs the namespace in `JS_NewContext`, keeps the active computation
-and flush guard on the runtime, and gives each context a pending list.
+and a batch marker on the runtime, and gives each context a pending list.
+While linked, the marker blocks nested delivery across contexts. It is
+unlinked on both normal return and exceptions. See `signal_realms()` in
+[api-test.c](api-test.c) for a shared state with two independent queues.
 It leaves the embedder's opaque slots, job queue, raw-context intrinsics,
 public ABI, syntax and bytecode format alone.
 
@@ -106,11 +111,11 @@ explicit GC, rendering and host I/O are outside the timed loops.
 
 | Operation | Iterations/sample | JS ns | Native ns | Native JS→C / C→JS |
 | --- | ---: | ---: | ---: | ---: |
-| State read | 1,000,000 | 32.8 | 15.5 | 1 / 0 |
-| Changed state write | 1,000,000 | 51.7 | 16.4 | 1 / 0 |
-| Write, flush and pull 100 dependents | 1,000 | 76,961 | 4,672 | 202 / 200 |
-| Write and pull a 100-node chain | 1,000 | 52,204 | 4,667 | 102 / 100 |
-| Write, flush and pull one of 10,000 bindings | 50,000 | 1,345.6 | 77.0 | 4 / 2 |
+| State read | 1,000,000 | 30.9 | 14.4 | 1 / 0 |
+| Changed state write | 1,000,000 | 51.0 | 15.6 | 1 / 0 |
+| Write, flush and pull 100 dependents | 1,000 | 75,212 | 4,969 | 202 / 200 |
+| Write and pull a 100-node chain | 1,000 | 51,786 | 4,747 | 102 / 100 |
+| Write, flush and pull one of 10,000 bindings | 50,000 | 1,305.9 | 76.7 | 4 / 2 |
 
 Crossings are **estimates** from the call graph per operation, counting
 signal methods and callback entries. The JS implementation has zero at this
@@ -157,5 +162,7 @@ Build both revisions with the same Release command above and run
 to 1,141,456 bytes (+17,280). Stripped size grew from 1,055,888 to
 1,072,432 bytes (+16,544). Mach-O alignment affects this delta.
 The idle CLI's reported allocation grew from 100,592 to 102,240 bytes
-(+1,648 and 25 additional live blocks). The benchmark excludes this
-fixed startup cost for both implementations.
+(+1,648 and 25 additional live blocks). The runtime structure grew
+from 528 to 552 bytes, including the batch marker. This fits in the
+same allocator size class here. The benchmark excludes the fixed
+startup cost for both implementations.
